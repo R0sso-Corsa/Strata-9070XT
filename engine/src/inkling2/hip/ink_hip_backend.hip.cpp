@@ -562,6 +562,10 @@ public:
         return r9700_ != nullptr && r9700_->cfg.cand_rows;
     }
 
+    bool prefers_candidate_rows() const noexcept override {
+        return r9700_ != nullptr && r9700_->cfg.cand_rows && !r9700_->cfg.exact;
+    }
+
     bool supports_sampled_spec() const noexcept override {
         if (r9700_ != nullptr) return r9700_->cfg.spec_opt && has_dspark_;
         return halo_ && halo_->cfg.sampled_tree && has_dspark_;
@@ -4838,7 +4842,13 @@ public:
             cum *= cal_conf(static_cast<double>(conf[i]));
             pref_p[i + 1] = pref_p[i] + cum;
         }
-        const int ctx_m_cap = (anchor_pos >= 12288) ? 5 : 8;
+        static const int df2_long_cap = [] {
+            const char* e = std::getenv("STRATA_INK_R9700_DF2_LONG_CAP");
+            return (e && *e) ? std::max(2, std::min(8, std::atoi(e))) : -1;
+        }();
+        const int ctx_m_cap = (anchor_pos >= 12288)
+            ? ((df2_long_cap > 0) ? df2_long_cap : (r9700_->cfg.rx9070_16g ? 8 : 5))
+            : 8;
         const int want = std::min(ctx_m_cap, max_draft + 1);
         int best_m = std::min(2, want);
         double best_rate = -1.0;
@@ -12396,11 +12406,11 @@ private:
                  !layer_is_sf4_mx8 && layer_sk_sf4_[ip] != 0 &&
                  D == 2304 && c_.inter == 1152 && c_.n_experts == 128 && c_.top_k == 8);
             const bool layer_is_sk_kcoal =
-                (layer_is_sk_fast && r9700_->cfg.kcoal_moe && B >= 3 && B <= 8 &&
+                (layer_is_sk_fast && r9700_->cfg.kcoal_moe && B >= 2 && B <= 8 &&
                  r9700_->d_moe_small_eids.dev_ptr != nullptr && r9700_->d_moe_tiles.dev_ptr != nullptr);
-            const bool r9700_tree_compact_f16 = (r9700_v2() && !exact_rows_ && B >= 3 &&
+            const bool r9700_tree_compact_f16 = (r9700_v2() && !exact_rows_ &&
                                                  r9700_->d_moe_tiles.dev_ptr != nullptr &&
-                                                 (layer_is_sf4_mx8 || layer_is_sk_kcoal));
+                                                 ((B >= 3 && layer_is_sf4_mx8) || layer_is_sk_kcoal));
             const bool use_direct_moe = !r9700_tree_compact_f16 && (B <= 6 || exact_rows_);
             const HipTailArgs tail_a = hip_tail_args(visit, use_direct_moe);
             const bool use_r9700_fast_rq =
@@ -12586,6 +12596,7 @@ private:
             }
 
             const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+            bool r9700_tree_bucket_sconv_fused = false;
             if (use_direct_moe) {
                 const bool use_r9700_q8_dir = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
                                                D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
@@ -12778,7 +12789,10 @@ private:
                             r9700::k_r9700_moe_build_hybrid_queues<2><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
                         }
                         pm(6);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w13_kcoal_sk<2><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, aq, ad, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w13_kcoal<1, 2><<<g_k13, 256, 0, stream_>>>(
                                 d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
                         } else {
@@ -12786,7 +12800,10 @@ private:
                                 d_exps, d_off, d_btk, small_eids, meta, nullptr, nullptr, nullptr, mlpf16, nullptr, nullptr, d_act, D, c_.inter, -1, c_.situ_beta, c_.situ_lb);
                         }
                         pm(7);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w2_kcoal_sk<2><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, d_by, D, c_.inter);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w2_kcoal<1, 2><<<g_k2, 256, 0, stream_>>>(
                                 d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
                         } else {
@@ -12934,26 +12951,39 @@ private:
                     launch_moe_w2_rdna2(d_exps, d_off, d_act, d_by, B, D, c_.inter, c_.n_experts, stream_);
                 }
 
-                k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                if (r9700_v2() && !exact_rows_ && B <= 8) {
+                    r9700::k_r9700_moe_reduce_shortconv4_tree_post<<<dim3((D + 31) / 32, 1), 32, 0, stream_>>>(
+                        d_by, d_s2b, tk_w,
+                        reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                        d_tm,
+                        reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * h_vstride),
+                        reinterpret_cast<uint16_t*>(d_tree_rec_mlp_.dev_ptr) + visit * h_trec_st,
+                        cur, B, c_.top_k, D);
+                    r9700_tree_bucket_sconv_fused = true;
+                } else {
+                    k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                }
             }
 
             // Tree post-MLP ShortConv + residual add
-            if (r9700_v2() && !exact_rows_) {
-                r9700::k_r9700_shortconv4_tree_post<<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                    moeout, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
-                    d_tm,
-                    reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * h_vstride),
-                    reinterpret_cast<uint16_t*>(d_tree_rec_mlp_.dev_ptr) + visit * h_trec_st,
-                    cur, nullptr, B, D);
-            } else {
-                k2_shortconv4_tree<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    moeout, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
-                    nullptr, d_tm,
-                    reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * h_vstride),
-                    reinterpret_cast<uint16_t*>(d_tree_rec_mlp_.dev_ptr) + visit * h_trec_st,
-                    msc, B, D, 0);
-                k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(cur, msc, cur, B * D);
+            if (!r9700_tree_bucket_sconv_fused) {
+                if (r9700_v2() && !exact_rows_) {
+                    r9700::k_r9700_shortconv4_tree_post<<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                        moeout, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                        d_tm,
+                        reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * h_vstride),
+                        reinterpret_cast<uint16_t*>(d_tree_rec_mlp_.dev_ptr) + visit * h_trec_st,
+                        cur, nullptr, B, D);
+                } else {
+                    k2_shortconv4_tree<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        moeout, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                        nullptr, d_tm,
+                        reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * h_vstride),
+                        reinterpret_cast<uint16_t*>(d_tree_rec_mlp_.dev_ptr) + visit * h_trec_st,
+                        msc, B, D, 0);
+                    k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(cur, msc, cur, B * D);
+                }
             }
             dbg_hash(visit * 4 + 2, cur, B, D);
             pm(8);

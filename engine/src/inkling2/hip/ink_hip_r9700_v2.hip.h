@@ -5672,6 +5672,66 @@ __global__ void __launch_bounds__(64, 8) k_r9700_shortconv4_tree_post(
 #endif
 }
 
+// Fused MoE bucket reduction + Tree Post-ShortConv + Residual Add for B <= 8
+// Grid: ((D + 31) / 32, 1), Block: 32 (72 CTAs for D=2304 across 64 CUs, 100% coalesced)
+__global__ void __launch_bounds__(32, 8) k_r9700_moe_reduce_shortconv4_tree_post(
+    const float* __restrict__ bucket_y,             // [B * top_k, D]
+    const int32_t* __restrict__ slotk_to_bidx,      // [B * top_k]
+    const float* __restrict__ topk_weights,         // [B * top_k]
+    const float* __restrict__ sconv_w,              // [D, 4]
+    const strata::inkling2::hip::TreeMetaDev* __restrict__ tmeta,
+    const uint16_t* __restrict__ hist_visit,        // [max_slots, 3, D]
+    uint16_t* __restrict__ tree_rec,                // [kTreeMaxM, D]
+    float* __restrict__ cur_inout,                  // [B, D]
+    int B, int top_k, int D) {
+#if INK_R9700_DEV
+    const int d = blockIdx.x * 32 + threadIdx.x;
+    if (d >= D) return;
+    const int slot = tmeta->slot;
+    const uint16_t* h_slot = hist_visit + static_cast<size_t>(slot) * 3 * D;
+
+    float x_raw[8], x_bf[8];
+    for (int m = 0; m < B; ++m) {
+        float acc = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            const int sk = m * top_k + k;
+            const int bi = slotk_to_bidx[sk];
+            acc = fmaf(bucket_y[static_cast<size_t>(bi) * D + d], topk_weights[sk], acc);
+        }
+        x_raw[m] = acc;
+        const uint16_t bf = strata::inkling2::hip::f32_to_bf16(acc);
+        tree_rec[static_cast<size_t>(m) * D + d] = bf;
+        x_bf[m] = bf16_to_f32(bf);
+    }
+
+    const float hs0 = bf16_to_f32(h_slot[0 * static_cast<size_t>(D) + d]);
+    const float hs1 = bf16_to_f32(h_slot[1 * static_cast<size_t>(D) + d]);
+    const float hs2 = bf16_to_f32(h_slot[2 * static_cast<size_t>(D) + d]);
+    const float4 sw = *reinterpret_cast<const float4*>(sconv_w + static_cast<size_t>(d) * 4);
+
+    auto get_lag = [&](int anc) -> float {
+        if (anc >= 0) return x_bf[anc];
+        const int idx = anc + 3;  // -1 -> 2, -2 -> 1, -3 -> 0
+        if (idx == 2) return hs2;
+        if (idx == 1) return hs1;
+        if (idx == 0) return hs0;
+        return 0.0f;
+    };
+
+    for (int m = 0; m < B; ++m) {
+        const float h2 = get_lag(tmeta->anc1[m]);
+        const float h1 = get_lag(tmeta->anc2[m]);
+        const float h0 = get_lag(tmeta->anc3[m]);
+        const float y = (x_raw[m] + sw.x * h0 + sw.y * h1 + sw.z * h2 + sw.w * x_raw[m]) * 0.44721359549995793f;
+        cur_inout[static_cast<size_t>(m) * D + d] += y;
+    }
+#else
+    (void)bucket_y; (void)slotk_to_bidx; (void)topk_weights; (void)sconv_w;
+    (void)tmeta; (void)hist_visit; (void)tree_rec; (void)cur_inout;
+    (void)B; (void)top_k; (void)D;
+#endif
+}
+
 // 64-CU Saturating BF16 Router GEMV [128, 2304] (2 experts per CTA x 4 waves/expert across ALL 64 CUs!)
 // Grid: (64, (M + MC - 1) / MC), Block: 256
 template <int MC>
