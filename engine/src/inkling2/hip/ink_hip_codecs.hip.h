@@ -5691,7 +5691,30 @@ __global__ void __launch_bounds__(256) k_quant_f16_to_q8_16(
     if (sub == 0) dst_d[blk] = am * (1.0f / 127.0f);
 }
 
-// BM=128, BN=128, BK=64 Pre-Q8 S_K 2x-Rate INT8 WMMA Grouped-MoE w13 + SITU (22 KB LDS, parallel iacc[2][4], m_tiles=8!)
+__device__ __forceinline__ int4 decode_sk_16_i8_lut(
+    const uint8_t* pl, int code, int j0,
+    const uint32_t* __restrict__ s_lut256, const uint32_t* __restrict__ s_s3_hi) {
+    if (code == CODE_S2_K) {
+        const uint32_t raw = ld_u32_unaligned(pl + (j0 >> 2));
+        return make_int4(
+            static_cast<int>(s_lut256[raw & 0xFFu]),
+            static_cast<int>(s_lut256[(raw >> 8) & 0xFFu]),
+            static_cast<int>(s_lut256[(raw >> 16) & 0xFFu]),
+            static_cast<int>(s_lut256[raw >> 24]));
+    }
+    if (code == CODE_S3_K) {
+        const uint32_t lo = ld_u32_unaligned(pl + (j0 >> 2));
+        const uint16_t hi = ld_u16_unaligned(pl + 64 + (j0 >> 3));
+        return make_int4(
+            static_cast<int>(s_lut256[lo & 0xFFu] | s_s3_hi[hi & 0xFu]),
+            static_cast<int>(s_lut256[(lo >> 8) & 0xFFu] | s_s3_hi[(hi >> 4) & 0xFu]),
+            static_cast<int>(s_lut256[(lo >> 16) & 0xFFu] | s_s3_hi[(hi >> 8) & 0xFu]),
+            static_cast<int>(s_lut256[lo >> 24] | s_s3_hi[hi >> 12]));
+    }
+    return decode_sk_16_i8(pl, code, j0);
+}
+
+// BM=128, BN=128, BK=64 Pre-Q8 S_K + LDS-LUT 2x-Rate INT8 WMMA Grouped-MoE w13 + SITU (23.1 KB LDS -> 2 WG/CU)
 __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8_128(
     const GpuExpertDesc* __restrict__ exps,
     const int32_t* __restrict__ exp_off,
@@ -5714,7 +5737,9 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8_128(
     __shared__ alignas(16) int8_t sWq[BN * LDI];   // 10,240 B
     __shared__ float sXd[BM];                      //    512 B
     __shared__ float sWs[BN];                      //    512 B
-    __shared__ int32_t sTok[BM];                   //    512 B -> 22.0 KB
+    __shared__ int32_t sTok[BM];                   //    512 B
+    __shared__ uint32_t s_lut256[256];             //  1,024 B
+    __shared__ uint32_t s_s3_hi[16];               //     64 B -> 23,104 B (< 32 KB -> 2 WG/CU)
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -5726,13 +5751,40 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8_128(
     const int wn = wave & 1;   // 0..1 (64 N cols/wave)
     const int N = 2 * inter;
     const int n_blk = blockIdx.x * BN;
+    const int code = desc.gu_code;
     const uint8_t* sk_w = desc.body + static_cast<size_t>(inter) * 2;
     const int nsb = D >> 8;
     const int nblk64 = D >> 6;
-    const int code = desc.gu_code;
     const int sb_b = sk_sb_bytes(code);
     const half_t* sq_xd = reinterpret_cast<const half_t*>(desc.body);
     const int t_stride = gridDim.z * BM;
+
+    if (code == CODE_S2_K) {
+        uint32_t w = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int8_t v = static_cast<int8_t>(static_cast<int>(((tid >> (2 * k)) & 3u) << 1) - 3);
+            w |= static_cast<uint32_t>(static_cast<uint8_t>(v)) << (8 * k);
+        }
+        s_lut256[tid] = w;
+    } else if (code == CODE_S3_K) {
+        uint32_t w = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t lo = (static_cast<uint32_t>(tid) >> (2 * k)) & 3u;
+            w |= ((lo << 1) | 1u) << (8 * k);
+        }
+        s_lut256[tid] = w;
+        if (tid < 16) {
+            uint32_t h = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (((tid >> k) & 1u) == 0u) h |= (0xF8u << (8 * k));
+            }
+            s_s3_hi[tid] = h;
+        }
+    }
+    sync_lds();
 
     for (int t0 = blockIdx.z * BM; t0 < m_e; t0 += t_stride) {
         const int tm = (m_e - t0 < BM) ? (m_e - t0) : BM;
@@ -5770,7 +5822,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8_128(
                 const int gn = n_blk + r;
                 if (gn < N) {
                     const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
+                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) =
+                        decode_sk_16_i8_lut(blk + 6, code, (g << 6) + q16 * 16, s_lut256, s_s3_hi);
                     if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
                 } else {
                     *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
@@ -5883,7 +5936,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8_128(
 #endif
 }
 
-// BM=128, BN=128, BK=64 Pre-Q8 S_K 2x-Rate INT8 WMMA Grouped-MoE w2 (21.5 KB LDS, parallel iacc[2][4], m_tiles=8!)
+// BM=128, BN=128, BK=64 Pre-Q8 S_K + LDS-LUT 2x-Rate INT8 WMMA Grouped-MoE w2 (22.6 KB LDS -> 2 WG/CU)
 __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8_128(
     const GpuExpertDesc* __restrict__ exps,
     const int32_t* __restrict__ exp_off,
@@ -5905,6 +5958,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8_128(
     __shared__ alignas(16) int8_t sWq[BN * LDI];
     __shared__ float sXd[BM];
     __shared__ float sWs[BN];
+    __shared__ uint32_t s_lut256[256];
+    __shared__ uint32_t s_s3_hi[16];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -5921,6 +5976,33 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8_128(
     const int sb_b = sk_sb_bytes(code);
     const int sub_per_row = inter >> 6;
     const int t_stride = gridDim.z * BM;
+
+    if (code == CODE_S2_K) {
+        uint32_t w = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int8_t v = static_cast<int8_t>(static_cast<int>(((tid >> (2 * k)) & 3u) << 1) - 3);
+            w |= static_cast<uint32_t>(static_cast<uint8_t>(v)) << (8 * k);
+        }
+        s_lut256[tid] = w;
+    } else if (code == CODE_S3_K) {
+        uint32_t w = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t lo = (static_cast<uint32_t>(tid) >> (2 * k)) & 3u;
+            w |= ((lo << 1) | 1u) << (8 * k);
+        }
+        s_lut256[tid] = w;
+        if (tid < 16) {
+            uint32_t h = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (((tid >> k) & 1u) == 0u) h |= (0xF8u << (8 * k));
+            }
+            s_s3_hi[tid] = h;
+        }
+    }
+    sync_lds();
 
     for (int t0 = blockIdx.z * BM; t0 < m_e; t0 += t_stride) {
         const int tm = (m_e - t0 < BM) ? (m_e - t0) : BM;
@@ -5958,7 +6040,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8_128(
                     const int s = sub_global >> 2;
                     const int g = sub_global & 3;
                     const uint8_t* blk = sk_w + (static_cast<size_t>(pair) * sb_per_pair + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
+                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) =
+                        decode_sk_16_i8_lut(blk + 6, code, (g << 6) + q16 * 16, s_lut256, s_s3_hi);
                     if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
                 } else {
                     *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);

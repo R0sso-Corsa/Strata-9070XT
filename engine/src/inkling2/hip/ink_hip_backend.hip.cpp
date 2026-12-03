@@ -3366,6 +3366,8 @@ public:
         return cap;
     }
 
+    int rx9070_stepdown_pos() const noexcept { return has_df2_ ? 32768 : 49152; }
+
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
         const int B_tot = batch.n_tokens;
         if (B_tot <= 0) return true;
@@ -3405,6 +3407,10 @@ public:
                 float* sub_logits = (logits_out && sub_want > 0) ? (logits_out + logit_cursor * V) : nullptr;
                 TapCapture sub_taps;
                 scratch_oom_ = false;
+                if (r9700_ && r9700_->cfg.rx9070_16g && scratch_B_ > 512 && sub_n <= 512 &&
+                    !sub.pos.empty() && sub.pos.back() >= rx9070_stepdown_pos()) {
+                    if (!shrink_prefill_scratch_to(512, err)) return false;
+                }
                 if (!forward_batch_chunk(sub, sub_logits, taps_out ? &sub_taps : nullptr, err)) {
                     if (shrink_cuts_after_oom(batch, sub, off, cuts, ci)) { err.clear(); --ci; continue; }   // ci is a size_t: the loop's ++ci brings it back to this piece
                     return false;
@@ -3416,6 +3422,11 @@ public:
                     }
                 }
                 logit_cursor += static_cast<size_t>(sub_want);
+            }
+            if (r9700_ && r9700_->cfg.rx9070_16g && scratch_B_ > kTreeMaxM &&
+                !batch.pos.empty() && batch.pos.back() >= rx9070_stepdown_pos() &&
+                !batch.want_logits.empty() && batch.want_logits.back() != 0) {
+                if (!shrink_prefill_scratch_to(kTreeMaxM, err)) return false;
             }
             return true;
         }
@@ -3462,6 +3473,10 @@ public:
                 sub.sampled_rows = batch.sampled_rows;
                 CandRows sub_out;
                 scratch_oom_ = false;
+                if (r9700_ && r9700_->cfg.rx9070_16g && scratch_B_ > 512 && sub_n <= 512 &&
+                    !sub.pos.empty() && sub.pos.back() >= rx9070_stepdown_pos()) {
+                    if (!shrink_prefill_scratch_to(512, err)) return false;
+                }
                 if (!forward_batch_chunk(sub, nullptr, nullptr, err, &sub_out)) {
                     if (shrink_cuts_after_oom(batch, sub, off, cuts, ci)) { err.clear(); --ci; continue; }
                     return false;
@@ -3472,6 +3487,11 @@ public:
                     out.idx.insert(out.idx.end(), sub_out.idx.begin(), sub_out.idx.end());
                     out.finite.insert(out.finite.end(), sub_out.finite.begin(), sub_out.finite.end());
                 }
+            }
+            if (r9700_ && r9700_->cfg.rx9070_16g && scratch_B_ > kTreeMaxM &&
+                !batch.pos.empty() && batch.pos.back() >= rx9070_stepdown_pos() &&
+                !batch.want_logits.empty() && batch.want_logits.back() != 0) {
+                if (!shrink_prefill_scratch_to(kTreeMaxM, err)) return false;
             }
             return true;
         }
@@ -3590,10 +3610,15 @@ public:
     std::vector<int> batch_cuts(const StepBatch& batch, int chunk_cap, int from = 0) const {
         const int B_tot = batch.n_tokens;
         const int k = r9700_fp8_split(batch);
+        const bool rx9070_stepdown = (r9700_ && r9700_->cfg.rx9070_16g && chunk_cap > 512 &&
+                                      !r9700::detail::env_set("STRATA_INK_R9700_CHUNK"));
         std::vector<int> cuts;
-        for (int off = from; off < B_tot; off += chunk_cap) {
-            if (k > 0 && off < k && off + chunk_cap > k) { cuts.push_back(off); cuts.push_back(k); }
+        for (int off = from; off < B_tot; ) {
+            const int step = (rx9070_stepdown && off < static_cast<int>(batch.pos.size()) && batch.pos[off] >= rx9070_stepdown_pos())
+                ? 512 : chunk_cap;
+            if (k > 0 && off < k && off + step > k) { cuts.push_back(off); cuts.push_back(k); }
             else cuts.push_back(off);
+            off += step;
         }
         cuts.push_back(B_tot);
         return cuts;
@@ -3954,7 +3979,9 @@ public:
         for (bool ok_l : layer_all_gpu_) if (!ok_l) return;
 
         std::string werr;
-        const int pre_B = std::min(max_ctx, std::max(512, guard_.max_prefill_chunk));
+        const int pre_B = (r9700_->cfg.rx9070_16g)
+            ? ((max_ctx <= 98304) ? std::min(max_ctx, std::max(512, guard_.max_prefill_chunk)) : 512)
+            : std::min(max_ctx, std::max(512, guard_.max_prefill_chunk));
         if (!ensure_batch_scratch(pre_B, werr)) return;
         (void)r9700_->ensure_q8_act(std::min(max_ctx, r9700_->cfg.rx9070_16g ? pre_B : 16384));
         if (r9700_->cfg.gqa4_attn || r9700_->cfg.fused_rel_attn) (void)r9700_->ensure_r_clip(pre_B, c_.n_head);
@@ -7596,9 +7623,20 @@ private:
     }
     bool scratch_oom_ = false;   // the last forward_batch_chunk failed on a scratch allocation (nothing of its step ran)
 
+    bool shrink_prefill_scratch_to(int target_B, std::string& err) {
+        if (!(r9700_ && r9700_->cfg.rx9070_16g && scratch_B_ > target_B)) return true;
+        static const bool shrink_on = r9700::detail::parse_env_truthy("STRATA_INK_RX9070_SHRINK_SCRATCH", true);
+        if (!shrink_on) return true;
+        (void)hipStreamSynchronize(stream_);
+        invalidate_graph();
+        r9700_->release_prefill_scratch();
+        scratch_B_ = 0;
+        return ensure_batch_scratch_impl(target_B, err);
+    }
+
     bool ensure_batch_scratch_impl(int B, std::string& err) {
         if (B <= scratch_B_) return true;
-        if (r9700_v2()) {
+        if (r9700_v2() && !r9700_->cfg.rx9070_16g) {
             B = std::max(B, std::min(max_ctx_, 512));
         }
         const int D = c_.hidden;
@@ -10648,7 +10686,8 @@ private:
                         // Wave-5 BM=128, BN=128 Grouped-MoE with m_tiles=8 hot-expert fan-out!
                         // Cold/avg experts (m_e <= 128) exit z>=1 on instruction #1 -> 1.0x W reads;
                         // Hot Zipfian experts (m_e=500..1000) fan out across 8 parallel CTAs sharing W in L2/MALL (ZERO tail stragglers!)
-                        const int m_tiles_128 = (B >= 1024) ? 8 : ((B >= 256) ? 4 : 2);
+                        static const int moe_mtiles_env = r9700::detail::parse_env_int("STRATA_HIP_MOE_MTILES", 0);
+                        const int m_tiles_128 = (moe_mtiles_env > 0) ? moe_mtiles_env : ((B >= 512) ? 8 : ((B >= 256) ? 4 : 2));
                         const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, m_tiles_128);
                         const dim3 g2((D + 127) / 128, c_.n_experts, m_tiles_128);
                         int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);

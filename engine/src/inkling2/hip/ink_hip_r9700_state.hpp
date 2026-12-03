@@ -790,6 +790,29 @@ struct R9700State {
         return true;
     }
 
+    void release_prefill_scratch() noexcept {
+        ++scratch_gen;
+        invalidate_graphs();
+        free_gpu_buffer(d_k_chunk_f16);
+        free_gpu_buffer(d_v_chunk_f16);
+        free_gpu_buffer(d_r_clip_f16);
+        attn_chunk_cap = 0;
+        if (q8_act_cap > 64) {
+            free_gpu_buffer(d_x_q8_pin);
+            free_gpu_buffer(d_x_sc_pin);
+            free_gpu_buffer(d_x_pin_v);
+            free_gpu_buffer(d_ctrl_cin_q8);
+            free_gpu_buffer(d_ctrl_cin_sc);
+            q8_act_cap = 0;
+        }
+        if (pass_msg_cap > 64) {
+            free_gpu_buffer(d_pass_msgs);
+            free_gpu_buffer(d_pass_mq8);
+            free_gpu_buffer(d_pass_msc);
+            pass_msg_cap = 0;
+        }
+    }
+
     bool ensure_r_clip(int B, int n_head) noexcept {
         const size_t need = static_cast<size_t>(B) * n_head * 16u * sizeof(half_t);
         if (d_r_clip_f16.bytes >= need && d_r_clip_f16.dev_ptr) return true;
