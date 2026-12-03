@@ -902,7 +902,7 @@ public:
                 } else if (rcfg.prefill_chunk > 0) {
                     const int cap_c = (opts.parallel > 1) ? std::min(rcfg.prefill_chunk, 2048) : rcfg.prefill_chunk;
                     r9700_->cfg.prefill_chunk = cap_c;
-                    guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, cap_c);
+                    guard_.max_prefill_chunk = rcfg.rx9070_16g ? cap_c : std::max(guard_.max_prefill_chunk, cap_c);
                 }
                 std::fprintf(stderr,
                              "[ink-hip] %s opt-in active (mode=%s, q8_trunk=%d, gqa4=%d, kcoal=%d, sk_q8=%d, b1_wmma=%d, q4_scr=%d, df2_fast=%d, fp8_moe=%d, chunk=%d)\n",
@@ -1050,6 +1050,8 @@ public:
 
         const std::string embed_k = "model.llm.embed.weight";
         const std::string unemb_k = "model.llm.unembed.weight";
+        const bool rx9070_host_embed = (r9700_ && r9700_->cfg.rx9070_16g &&
+                                        r9700::detail::parse_env_truthy("STRATA_INK_RX9070_HOST_EMBED", true));
 
         for (const auto& kv : model.m.trunk) {
             const std::string& name = kv.first;
@@ -1057,7 +1059,7 @@ public:
             if (name == embed_k || name == unemb_k) {
                 GpuPackedTensor pt;
                 pt.info = ti;
-                if (name == embed_k && model.m.embed_host_tail && ti.bytes > 0) {
+                if (name == embed_k && (model.m.embed_host_tail || rx9070_host_embed) && ti.bytes > 0) {
                     // compact GGUF trunk (GSQ-RCO files): the 0.9 GB embedding table stays in pinned mapped host RAM, a lookup reads one 4.6 KB row over PCIe
                     if (!hip_ok(alloc_gpu_buffer(pt.buf, ti.bytes, true, true), "alloc host embed", err)) return false;
                     std::memcpy(pt.buf.host_ptr, sec1.data() + ti.off, ti.bytes);
@@ -2918,6 +2920,7 @@ public:
             }
             if (!hip_ok(hipStreamSynchronize(stream_), "halo init transcode sync", err)) return false;
         }
+        dump_vram_audit("post-init");
         return true;
     }
 
@@ -2943,7 +2946,7 @@ public:
             const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
             const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
             const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
-            if (!(!mem_info_.is_uma && !swa_pools_[0].host_offload && ck.alloc_dev(need_kvb, need_scb))) {
+            if (!(!(r9700_ && r9700_->cfg.rx9070_16g) && !mem_info_.is_uma && !swa_pools_[0].host_offload && ck.alloc_dev(need_kvb, need_scb))) {
                 (void)ck.alloc_host(need_kvb, need_scb);
             }
             if (!ck.sc_k.dev_ptr) {
@@ -2964,6 +2967,7 @@ public:
         }
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].clear();
         if (halo_ && slot < static_cast<int>(halo_->slot_ewma_acc.size())) halo_->slot_ewma_acc[slot] = 2.0f;
+        dump_vram_audit("post-alloc-slot");
         return true;
     }
 
@@ -7291,7 +7295,7 @@ private:
         for (const auto& b : trunk_qkvrg_) tot += b.bytes;
         for (const auto& kv : trunk_bf16_) tot += kv.second.bytes;
         for (const auto& kv : trunk_f32_) tot += kv.second.bytes;
-        for (const auto& kv : packed_trunk_) tot += (model_ && model_->m.embed_host_tail && kv.second.buf.host_mapped) ? 0u : kv.second.buf.bytes;
+        for (const auto& kv : packed_trunk_) tot += kv.second.buf.host_mapped ? 0u : kv.second.buf.bytes;
         for (const auto& kv : static_sconv_) tot += kv.second.bytes;
         for (const auto& b : d_msg_queries_) tot += b.bytes;
         for (const auto& kv : dspark_bf16_) tot += kv.second.bytes;
@@ -7301,6 +7305,104 @@ private:
         tot += d_sconv_k_all_.bytes + d_sconv_v_all_.bytes + d_sconv_attn_all_.bytes + d_sconv_mlp_all_.bytes;
         if (r9700_) tot += r9700_->allocated_bytes();
         return tot;
+    }
+
+    void dump_vram_audit(const char* tag) const noexcept {
+        const char* ev = std::getenv("STRATA_INK_VRAM_AUDIT");
+        if (!ev || ev[0] != '1') return;
+        auto mib = [](size_t b) -> double { return static_cast<double>(b) / 1048576.0; };
+        size_t qkvrg_b = 0, bf16_b = 0, f32_b = 0, packed_b = 0, sc_w_b = 0, msg_b = 0;
+        for (const auto& b : trunk_qkvrg_) qkvrg_b += b.bytes;
+        for (const auto& kv : trunk_bf16_) bf16_b += kv.second.bytes;
+        for (const auto& kv : trunk_f32_) f32_b += kv.second.bytes;
+        for (const auto& kv : packed_trunk_) {
+            const size_t tb = kv.second.buf.host_mapped ? 0u : kv.second.buf.bytes;
+            packed_b += tb;
+            std::fprintf(stderr, "[VRAM-AUDIT %s]   packed[%s] = %.2f MiB (host_mapped=%d)\n",
+                         tag, kv.first.c_str(), mib(kv.second.buf.bytes), kv.second.buf.host_mapped ? 1 : 0);
+        }
+        for (const auto& kv : static_sconv_) sc_w_b += kv.second.bytes;
+        for (const auto& b : d_msg_queries_) msg_b += b.bytes;
+        size_t ds_b = 0, ds_slot_b = 0;
+        for (const auto& kv : dspark_bf16_) ds_b += kv.second.bytes;
+        for (const auto& kv : dspark_f32_) ds_b += kv.second.bytes;
+        for (const auto& b : dspark_qkv_) ds_b += b.bytes;
+        for (const auto& b : dspark_gu_) ds_b += b.bytes;
+        ds_b += d_dspark_state_.bytes + d_dspark_state2_.bytes +
+                d_dspark_latent_.bytes + d_dspark_corr_.bytes + d_dspark_toks_.bytes +
+                d_dspark_blk_v_.bytes + d_dspark_blk_i_.bytes + d_dspark_cand_v_.bytes + d_dspark_cand_i_.bytes +
+                ds_cur_.bytes + ds_res_.bytes + ds_h_.bytes + ds_q_.bytes + ds_k_.bytes + ds_v_.bytes +
+                ds_ao_.bytes + ds_mg_.bytes + ds_mu_.bytes + ds_qkv_.bytes + ds_gu_.bytes +
+                d_beam_pool_.bytes + d_beam_cnt_.bytes + d_beam_tok_.bytes + d_beam_node_.bytes + d_beam_lp_.bytes +
+                d_beam_st_a_.bytes + d_beam_st_b_.bytes + d_beam_lat_.bytes + d_beam_corr_.bytes + d_beam_scores_.bytes;
+        for (const auto& sl : slots_) {
+            for (const auto& b : sl.dspark_k) ds_slot_b += b.bytes;
+            for (const auto& b : sl.dspark_v) ds_slot_b += b.bytes;
+            ds_slot_b += sl.dspark_frnn.bytes + sl.sconv_snap_k.bytes + sl.sconv_snap_v.bytes +
+                         sl.sconv_snap_attn.bytes + sl.sconv_snap_mlp.bytes +
+                         sl.sconv_rec_k.bytes + sl.sconv_rec_v.bytes + sl.sconv_rec_attn.bytes + sl.sconv_rec_mlp.bytes;
+        }
+        size_t swa_b = 0, glob_b = 0;
+        for (const auto& p : swa_pools_) swa_b += p.allocated_bytes();
+        for (const auto& p : glob_pools_) glob_b += p.allocated_bytes();
+        const size_t sconv_state_b = d_sconv_k_all_.bytes + d_sconv_v_all_.bytes + d_sconv_attn_all_.bytes + d_sconv_mlp_all_.bytes;
+        size_t ckpt_b = 0;
+        for (const auto& ck : ckpts_) {
+            if (ck.on_dev) ckpt_b += ck.d_k.bytes + ck.d_v.bytes + ck.d_ks.bytes + ck.d_vs.bytes;
+            ckpt_b += ck.sc_k.bytes + ck.sc_v.bytes + ck.sc_attn.bytes + ck.sc_mlp.bytes;
+        }
+        size_t batch_sc_b =
+            sc_slot_ids_.bytes + sc_pos_.bytes + sc_tok_ids_.bytes + sc_img_idx_.bytes + sc_want_idx_.bytes +
+            sc_grp_slot_.bytes + sc_grp_off_.bytes + sc_grp_tok_.bytes + sc_x_bf16_.bytes + sc_qkvrg_out_.bytes +
+            sc_cur_.bytes + sc_res_.bytes + sc_in0_.bytes + sc_in1_.bytes + sc_in2_.bytes + sc_mx3_.bytes +
+            sc_msgs_.bytes + sc_ctrl_tmp_.bytes + sc_ctrl_in_.bytes + sc_ctrl_gain_.bytes + sc_ctrl_forget_.bytes +
+            sc_q_.bytes + sc_k_raw_.bytes + sc_v_raw_.bytes + sc_k_conv_.bytes + sc_v_conv_.bytes + sc_r_raw_.bytes +
+            sc_rel_bias_.bytes + sc_sinks_.bytes + sc_gate_a_.bytes + sc_k_dyn_.bytes + sc_v_dyn_.bytes +
+            sc_attn_out_.bytes + sc_splitkv_part_.bytes + sc_o_proj_.bytes + sc_a_sconv_.bytes + sc_mlp_in_.bytes +
+            sc_mlp_f16_.bytes + sc_r_logits_.bytes + sc_topk_ids_.bytes + sc_topk_w_.bytes + sc_moe_act_.bytes +
+            sc_moe_gu_.bytes + sc_moe_ye_.bytes + sc_moe_out_.bytes + sc_m_sconv_.bytes + sc_exp_off_.bytes +
+            sc_exp_cur_.bytes + sc_x_q8_.bytes + sc_x_d_.bytes + sc_act_q8_.bytes + sc_act_d_.bytes +
+            sc_bucket_tok_.bytes + sc_slotk_bidx_.bytes + sc_bucket_x_f16_.bytes + sc_bucket_y_.bytes +
+            sc_exp_tok_idx_.bytes + sc_exp_tok_w_.bytes + sc_h_norm_.bytes + sc_blk_ptrs_.bytes +
+            sc_prelude_.bytes + sc_bank_out_.bytes + sc_logits_.bytes + d_dbg_hash_.bytes;
+        for (const auto& b : sc_blocks_) batch_sc_b += b.bytes;
+        for (const auto& b : sc_bank_) batch_sc_b += b.bytes;
+        for (int k = 0; k < 4; ++k) batch_sc_b += sc_taps_[k].bytes;
+        size_t tree_sc_b =
+            d_tree_meta_.bytes + d_tree_k_.bytes + d_tree_v_.bytes + d_tree_rec_k_.bytes + d_tree_rec_v_.bytes +
+            d_tree_rec_attn_.bytes + d_tree_rec_mlp_.bytes + d_tree_h_f16_.bytes + d_tree_arg_v_.bytes +
+            d_tree_arg_i_.bytes + d_tree_arg_out_.bytes + d_tree_kv_descs_.bytes;
+        for (int k = 0; k < 4; ++k) tree_sc_b += d_tree_taps_win_[k].bytes;
+        size_t r9_tot = 0, r9_q8t = 0, r9_rc = 0, r9_scr = 0, r9_win = 0;
+        if (r9700_) {
+            r9_tot = r9700_->allocated_bytes();
+            for (const auto& q : r9700_->q8_qkvrg) r9_q8t += q.bytes();
+            for (const auto& q : r9700_->q8_wo) r9_q8t += q.bytes();
+            for (const auto& q : r9700_->q8_router) r9_rc += q.bytes();
+            for (const auto& c : r9700_->q8_ctrl_down) r9_rc += c.bytes();
+            for (const auto& c : r9700_->q8_ctrl_gf) r9_rc += c.bytes();
+            r9_rc += r9700_->d_core_msg_q.bytes + r9700_->d_pass_msgs.bytes + r9700_->d_pass_mq8.bytes + r9700_->d_pass_msc.bytes;
+            r9_scr = r9700_->d_screen_q4_full.bytes + r9700_->d_screen_sc32_full.bytes +
+                     r9700_->d_screen_q4.bytes + r9700_->d_screen_sc64.bytes;
+            for (int k = 0; k < 4; ++k) r9_win += r9700_->d_tree16_taps_win[k].bytes;
+            r9_win += r9700_->d_st_tok.bytes + r9700_->d_st_par.bytes + r9700_->d_st_qprob.bytes + r9700_->d_winpath.bytes;
+        }
+        size_t fr = 0, tot = 0;
+        (void)hipMemGetInfo(&fr, &tot);
+        const size_t tracked = vram_used_bytes() + ds_slot_b + ckpt_b + batch_sc_b + tree_sc_b;
+        const size_t hip_used = (tot > fr) ? (tot - fr) : 0u;
+        const size_t hidden = (hip_used > tracked) ? (hip_used - tracked) : 0u;
+        std::fprintf(stderr,
+                     "[VRAM-AUDIT %s] experts=%.1f exp_stage=%.1f packed=%.1f qkvrg=%.1f bf16(%zu)=%.1f f32(%zu)=%.1f sconv_w=%.1f msgq=%.1f | "
+                     "dspark=%.1f ds_slot=%.1f | r9700=%.1f (q8t=%.1f rc=%.1f scr=%.1f win=%.1f rest=%.1f) | "
+                     "swa=%.1f glob=%.1f sconv_st=%.1f ckpt=%.1f | batch_sc(B=%d)=%.1f tree_sc=%.1f | "
+                     "vram_used=%.1f tracked=%.1f | hipMem_used=%.1f/%.1f free=%.1f hidden_delta=%.1f MiB\n",
+                     tag, mib(expert_gpu_arena_.bytes), mib(d_exp_stage_.bytes), mib(packed_b), mib(qkvrg_b),
+                     trunk_bf16_.size(), mib(bf16_b), trunk_f32_.size(), mib(f32_b), mib(sc_w_b), mib(msg_b),
+                     mib(ds_b), mib(ds_slot_b), mib(r9_tot), mib(r9_q8t), mib(r9_rc), mib(r9_scr), mib(r9_win),
+                     mib(r9_tot - r9_q8t - r9_rc - r9_scr - r9_win),
+                     mib(swa_b), mib(glob_b), mib(sconv_state_b), mib(ckpt_b), scratch_B_, mib(batch_sc_b), mib(tree_sc_b),
+                     mib(vram_used_bytes()), mib(tracked), mib(hip_used), mib(tot), mib(fr), mib(hidden));
     }
 
     bool ensure_peer_scratch(int B, std::string& err) {

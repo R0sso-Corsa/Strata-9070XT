@@ -236,7 +236,7 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
             cfg.df2_fast       = detail::parse_env_truthy("STRATA_INK_R9700_DF2_FAST", true);
             cfg.sk_q8_moe      = detail::parse_env_truthy("STRATA_INK_R9700_SK_Q8", true);
             cfg.b1_wmma_attn   = detail::parse_env_truthy("STRATA_INK_R9700_B1_WMMA_ATTN", true);
-            cfg.prefill_chunk  = std::clamp(detail::parse_env_int("STRATA_INK_R9700_CHUNK", 1024), 512, 4096);
+            cfg.prefill_chunk  = std::clamp(detail::parse_env_int("STRATA_INK_R9700_CHUNK", 512), 512, 4096);
             cfg.v2 = cfg.q8_trunk || cfg.gqa4_attn || cfg.kcoal_moe || cfg.q4_screen || cfg.df2_fast || cfg.coda_sf4 || cfg.sk_q8_moe;
         } else {
             cfg.prefill_chunk = 0;
