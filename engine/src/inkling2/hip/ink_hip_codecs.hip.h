@@ -2945,6 +2945,18 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
         const hv2 hp = {sf4_e2m1_f16(static_cast<uint32_t>(tid) & 15u), sf4_e2m1_f16(static_cast<uint32_t>(tid) >> 4)};
         s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
         s_sf4_sc[tid] = e4m3fn_to_f32(static_cast<uint8_t>(tid));
+    } else if (desc.gu_code == CODE_S2_K) {
+        if (tid < 16) {
+            const hv2 hp = {static_cast<half_t>(static_cast<int>((tid & 3u) << 1) - 3),
+                            static_cast<half_t>(static_cast<int>(((tid >> 2) & 3u) << 1) - 3)};
+            s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
+        }
+    } else if (desc.gu_code == CODE_S3_K) {
+        if (tid < 64) {
+            const hv2 hp = {static_cast<half_t>(static_cast<int>((tid & 7u) << 1) - 7),
+                            static_cast<half_t>(static_cast<int>(((tid >> 3) & 7u) << 1) - 7)};
+            s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
+        }
     }
     __syncthreads();
     if (j >= inter) return;
@@ -3024,11 +3036,11 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
             const uint8_t* blk = wr + static_cast<size_t>(s) * 70;
             const float eff = decode_sk_sub_eff_i8(blk, CODE_S2_K, sub);
             const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (s << 8) + j0);
-            const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, CODE_S2_K, j0);
-            float d = fdot2_f32(wv.x, xv.x, 0.0f);
-            d = fdot2_f32(wv.y, xv.y, d);
-            d = fdot2_f32(wv.z, xv.z, d);
-            d = fdot2_f32(wv.w, xv.w, d);
+            const uint16_t raw = ld_u16_unaligned(blk + 6 + (j0 >> 2));
+            float d = fdot2_f32(s_sf4_pair[raw & 15u], xv.x, 0.0f);
+            d = fdot2_f32(s_sf4_pair[(raw >> 4) & 15u], xv.y, d);
+            d = fdot2_f32(s_sf4_pair[(raw >> 8) & 15u], xv.z, d);
+            d = fdot2_f32(s_sf4_pair[raw >> 12], xv.w, d);
             acc = fmaf(d, eff, acc);
         }
     } else if (desc.gu_code == CODE_S3_K) {
@@ -3041,11 +3053,16 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
             const uint8_t* blk = wr + static_cast<size_t>(s) * 102;
             const float eff = decode_sk_sub_eff_i8(blk, CODE_S3_K, sub);
             const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (s << 8) + j0);
-            const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, CODE_S3_K, j0);
-            float d = fdot2_f32(wv.x, xv.x, 0.0f);
-            d = fdot2_f32(wv.y, xv.y, d);
-            d = fdot2_f32(wv.z, xv.z, d);
-            d = fdot2_f32(wv.w, xv.w, d);
+            const uint16_t lo = ld_u16_unaligned(blk + 6 + (j0 >> 2));
+            const uint8_t  hi = (blk + 6)[64 + (j0 >> 3)];
+            const uint32_t p0 = ((lo & 3u) | ((hi & 1u) << 2)) | ((((lo >> 2) & 3u) | (((hi >> 1) & 1u) << 2)) << 3);
+            const uint32_t p1 = (((lo >> 4) & 3u) | (((hi >> 2) & 1u) << 2)) | ((((lo >> 6) & 3u) | (((hi >> 3) & 1u) << 2)) << 3);
+            const uint32_t p2 = (((lo >> 8) & 3u) | (((hi >> 4) & 1u) << 2)) | ((((lo >> 10) & 3u) | (((hi >> 5) & 1u) << 2)) << 3);
+            const uint32_t p3 = (((lo >> 12) & 3u) | (((hi >> 6) & 1u) << 2)) | ((((lo >> 14) & 3u) | (((hi >> 7) & 1u) << 2)) << 3);
+            float d = fdot2_f32(s_sf4_pair[p0], xv.x, 0.0f);
+            d = fdot2_f32(s_sf4_pair[p1], xv.y, d);
+            d = fdot2_f32(s_sf4_pair[p2], xv.z, d);
+            d = fdot2_f32(s_sf4_pair[p3], xv.w, d);
             acc = fmaf(d, eff, acc);
         }
     } else {
@@ -3111,11 +3128,11 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     }
 
     const half_t* arow = act_in + static_cast<size_t>(slot_k) * inter;
-    __shared__ alignas(16) half_t sA[1024];  // 2,048 B
+    __shared__ alignas(16) half_t sA[1536];  // 3,072 B
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ uint32_t s_sf4_pair[256];     // 1,024 B
     __shared__ float s_sf4_sc[256];          // 1,024 B
-    const bool use_sa = (inter <= 1024 && (inter & 7) == 0);
+    const bool use_sa = (inter <= 1536 && (inter & 7) == 0);
     if (use_sa) {
         const int i8 = inter >> 3;
         const uint4* a8 = reinterpret_cast<const uint4*>(arow);
@@ -3128,6 +3145,18 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
         const hv2 hp = {sf4_e2m1_f16(static_cast<uint32_t>(tid) & 15u), sf4_e2m1_f16(static_cast<uint32_t>(tid) >> 4)};
         s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
         s_sf4_sc[tid] = e4m3fn_to_f32(static_cast<uint8_t>(tid));
+    } else if (desc.dn_code == CODE_S2_K) {
+        if (tid < 16) {
+            const hv2 hp = {static_cast<half_t>(static_cast<int>((tid & 3u) << 1) - 3),
+                            static_cast<half_t>(static_cast<int>(((tid >> 2) & 3u) << 1) - 3)};
+            s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
+        }
+    } else if (desc.dn_code == CODE_S3_K) {
+        if (tid < 64) {
+            const hv2 hp = {static_cast<half_t>(static_cast<int>((tid & 7u) << 1) - 7),
+                            static_cast<half_t>(static_cast<int>(((tid >> 3) & 7u) << 1) - 7)};
+            s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
+        }
     }
     __syncthreads();
     if (row >= D) return;
@@ -3212,12 +3241,13 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
                 const uint8_t* blk = pr + static_cast<size_t>(sub_global >> 2) * 70;
                 const int g = sub_global & 3;
                 const float eff = decode_sk_sub_eff_i8(blk, CODE_S2_K, g);
-                const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, CODE_S2_K, (g << 6) + l8 * 8);
+                const int idx = (g << 6) + l8 * 8;
+                const uint16_t raw = ld_u16_unaligned(blk + 6 + (idx >> 2));
                 const uint4 xv = *reinterpret_cast<const uint4*>(asrc + (sg << 6) + l8 * 8);
-                float d = fdot2_f32(wv.x, xv.x, 0.0f);
-                d = fdot2_f32(wv.y, xv.y, d);
-                d = fdot2_f32(wv.z, xv.z, d);
-                d = fdot2_f32(wv.w, xv.w, d);
+                float d = fdot2_f32(s_sf4_pair[raw & 15u], xv.x, 0.0f);
+                d = fdot2_f32(s_sf4_pair[(raw >> 4) & 15u], xv.y, d);
+                d = fdot2_f32(s_sf4_pair[(raw >> 8) & 15u], xv.z, d);
+                d = fdot2_f32(s_sf4_pair[raw >> 12], xv.w, d);
                 acc = fmaf(d, eff, acc);
             }
         }
@@ -3237,12 +3267,18 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
                 const uint8_t* blk = pr + static_cast<size_t>(sub_global >> 2) * 102;
                 const int g = sub_global & 3;
                 const float eff = decode_sk_sub_eff_i8(blk, CODE_S3_K, g);
-                const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, CODE_S3_K, (g << 6) + l8 * 8);
+                const int idx = (g << 6) + l8 * 8;
+                const uint16_t lo = ld_u16_unaligned(blk + 6 + (idx >> 2));
+                const uint8_t  hi = (blk + 6)[64 + (idx >> 3)];
+                const uint32_t p0 = ((lo & 3u) | ((hi & 1u) << 2)) | ((((lo >> 2) & 3u) | (((hi >> 1) & 1u) << 2)) << 3);
+                const uint32_t p1 = (((lo >> 4) & 3u) | (((hi >> 2) & 1u) << 2)) | ((((lo >> 6) & 3u) | (((hi >> 3) & 1u) << 2)) << 3);
+                const uint32_t p2 = (((lo >> 8) & 3u) | (((hi >> 4) & 1u) << 2)) | ((((lo >> 10) & 3u) | (((hi >> 5) & 1u) << 2)) << 3);
+                const uint32_t p3 = (((lo >> 12) & 3u) | (((hi >> 6) & 1u) << 2)) | ((((lo >> 14) & 3u) | (((hi >> 7) & 1u) << 2)) << 3);
                 const uint4 xv = *reinterpret_cast<const uint4*>(asrc + (sg << 6) + l8 * 8);
-                float d = fdot2_f32(wv.x, xv.x, 0.0f);
-                d = fdot2_f32(wv.y, xv.y, d);
-                d = fdot2_f32(wv.z, xv.z, d);
-                d = fdot2_f32(wv.w, xv.w, d);
+                float d = fdot2_f32(s_sf4_pair[p0], xv.x, 0.0f);
+                d = fdot2_f32(s_sf4_pair[p1], xv.y, d);
+                d = fdot2_f32(s_sf4_pair[p2], xv.z, d);
+                d = fdot2_f32(s_sf4_pair[p3], xv.w, d);
                 acc = fmaf(d, eff, acc);
             }
         }
@@ -3609,6 +3645,18 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
         const hv2 hp = {sf4_e2m1_f16(static_cast<uint32_t>(tid) & 15u), sf4_e2m1_f16(static_cast<uint32_t>(tid) >> 4)};
         s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
         s_sf4_sc[tid] = e4m3fn_to_f32(static_cast<uint8_t>(tid));
+    } else if (desc.gu_code == CODE_S2_K) {
+        if (tid < 16) {
+            const hv2 hp = {static_cast<half_t>(static_cast<int>((tid & 3u) << 1) - 3),
+                            static_cast<half_t>(static_cast<int>(((tid >> 2) & 3u) << 1) - 3)};
+            s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
+        }
+    } else if (desc.gu_code == CODE_S3_K) {
+        if (tid < 64) {
+            const hv2 hp = {static_cast<half_t>(static_cast<int>((tid & 7u) << 1) - 7),
+                            static_cast<half_t>(static_cast<int>(((tid >> 3) & 7u) << 1) - 7)};
+            s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
+        }
     }
     __syncthreads();
     if (j >= inter) return;

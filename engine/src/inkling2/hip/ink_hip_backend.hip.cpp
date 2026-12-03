@@ -237,6 +237,7 @@ struct VisitKvPool {
     int max_pages_per_slot = 16;
     int kv_dim = 1024;
     int cap_pages = 0;
+    int max_grow_step = 0;
     int used_pages = 0;
     uint64_t pool_gen = 0;
 
@@ -268,6 +269,7 @@ struct VisitKvPool {
         is_fp8 = fp8;
         is_uma = uma;
         host_offload = false;
+        max_grow_step = 0;
         max_slots = n_slots;
         max_pages_per_slot = std::max(1, max_pages);
         kv_dim = kvd;
@@ -316,6 +318,9 @@ struct VisitKvPool {
         const size_t page_b = static_cast<size_t>(kKvPageTokens) * kv_dim * elem_b;
 
         int new_cap = std::min(max_total_pages, std::max(min_pages, std::max(16, cap_pages * 2)));
+        if (max_grow_step > 0 && cap_pages >= 512 && new_cap > cap_pages + max_grow_step) {
+            new_cap = std::min(max_total_pages, std::max(min_pages, cap_pages + max_grow_step));
+        }
         size_t vfree = 0, vtot = 0;
         const bool have_vinfo = (!is_uma && !host_offload && hipMemGetInfo(&vfree, &vtot) == hipSuccess);
         bool force_spill = false;
@@ -643,13 +648,14 @@ public:
                           halo_->cfg.exact_mode ? "exact" : "fast");
         } else {
             if (r9700_) {
-                std::snprintf(buf, sizeof(buf), "%s (%s, %d CUs, UMA=%d, eff=%.2f GiB, chunk<=%d, blasLt=%d, hybrid=%d, r9700=%s)",
+                std::snprintf(buf, sizeof(buf), "%s (%s, %d CUs, UMA=%d, eff=%.2f GiB, chunk<=%d, blasLt=%d, hybrid=%d, %s=%s)",
                               mem_info_.device_name, mem_info_.arch_name, mem_info_.cu_count,
                               mem_info_.is_uma ? 1 : 0,
                               static_cast<double>(mem_info_.effective_total_bytes) / 1073741824.0,
                               guard_.max_prefill_chunk,
                               blaslt_.ready() ? 1 : 0,
                               hybrid_.active() ? 1 : 0,
+                              r9700_->cfg.rx9070_16g ? "rx9070" : "r9700",
                               r9700_->cfg.exact ? "exact" : "fast");
             } else {
                 std::snprintf(buf, sizeof(buf), "%s (%s, %d CUs, UMA=%d, eff=%.2f GiB, chunk<=%d, blasLt=%d, hybrid=%d)",
@@ -899,9 +905,11 @@ public:
                     guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, cap_c);
                 }
                 std::fprintf(stderr,
-                             "[ink-hip] R9700 opt-in active (mode=%s, q8_trunk=%d, gqa4=%d, kcoal=%d, q4_scr=%d, df2_fast=%d, fp8_moe=%d, chunk=%d)\n",
+                             "[ink-hip] %s opt-in active (mode=%s, q8_trunk=%d, gqa4=%d, kcoal=%d, sk_q8=%d, b1_wmma=%d, q4_scr=%d, df2_fast=%d, fp8_moe=%d, chunk=%d)\n",
+                             r9700_->cfg.rx9070_16g ? "RX9070-16G" : "R9700",
                              r9700_->cfg.exact ? "EXACT" : (r9700_->cfg.v2 ? "FAST" : "DEFAULT (0.2.23 set)"),
                              (int)r9700_->cfg.q8_trunk, (int)r9700_->cfg.gqa4_attn, (int)r9700_->cfg.kcoal_moe,
+                             (int)r9700_->cfg.sk_q8_moe, (int)r9700_->cfg.b1_wmma_attn,
                              (int)r9700_->cfg.q4_screen, (int)r9700_->cfg.df2_fast, (int)r9700_->cfg.fp8_moe,
                              r9700_->cfg.prefill_chunk);
             }
@@ -2181,11 +2189,13 @@ public:
         layer_all_ep2_.assign(c_.n_phys, true);
         layer_gu_class_.assign(c_.n_phys, 3);
         layer_dn_class_.assign(c_.n_phys, 3);
+        layer_sk_sf4_.assign(c_.n_phys, 0);
         for (int il = 0; il < c_.n_phys; ++il) {
             std::vector<GpuExpertDesc> tbl(c_.n_experts);
             std::vector<GpuExpertDesc> peer_tbl(ep2_active_ ? c_.n_experts : 0);
             bool all_gu_sk = true, all_gu_sf4 = true, all_gu_mx8 = true;
             bool all_dn_sk = true, all_dn_sf4 = true, all_dn_mx8 = true;
+            bool all_sk_sf4 = true;
             for (int e = 0; e < c_.n_experts; ++e) {
                 const int dir_idx = model.dir_index_of[il * c_.n_experts + e];
                 GpuExpertDesc d{};
@@ -2204,6 +2214,10 @@ public:
                     if (d.dn_code != CODE_SF4) all_dn_sf4 = false;
                     if (d.dn_code != CODE_MX8) all_dn_mx8 = false;
                     if (d.dn_code == CODE_SF4 || d.dn_code == CODE_MX8 || d.dn_code == CODE_GGUF_RAW) all_dn_sk = false;
+                    if (d.gu_code == CODE_MX8 || d.gu_code == CODE_GGUF_RAW ||
+                        d.dn_code == CODE_MX8 || d.dn_code == CODE_GGUF_RAW) {
+                        all_sk_sf4 = false;
+                    }
                 } else if (ep2_active_ && dir_idx >= 0 && peer_expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) {
                     pd.body = peer_expert_gpu_arena_.dev_ptr + peer_expert_gpu_offset_[dir_idx];
                     pd.dn_offset = dir[dir_idx].dn_offset;
@@ -2211,16 +2225,19 @@ public:
                     pd.dn_code = dir[dir_idx].dn_code_id;
                     layer_all_gpu_[il] = false;
                     all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_dn_sk = all_dn_sf4 = all_dn_mx8 = false;
+                    all_sk_sf4 = false;
                 } else {
                     layer_all_gpu_[il] = false;
                     layer_all_ep2_[il] = false;
                     all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_dn_sk = all_dn_sf4 = all_dn_mx8 = false;
+                    all_sk_sf4 = false;
                 }
                 tbl[e] = d;
                 if (ep2_active_) peer_tbl[e] = pd;
             }
             layer_gu_class_[il] = all_gu_sk ? 0 : (all_gu_sf4 ? 1 : (all_gu_mx8 ? 2 : 3));
             layer_dn_class_[il] = all_dn_sk ? 0 : (all_dn_sf4 ? 1 : (all_dn_mx8 ? 2 : 3));
+            layer_sk_sf4_[il] = all_sk_sf4 ? 1 : 0;
             h_layer_exps_[il] = tbl;
             if (!upload_raw(d_layer_exps_[il], tbl.data(), tbl.size() * sizeof(GpuExpertDesc), err)) return false;
             if (ep2_active_) {
@@ -2234,10 +2251,10 @@ public:
             }
         }
         {   // which expert codecs the layers have (the FP8 prompt-row MoE and the K-coalesced decode MoE run on the SF4 / MX8 layers only): one line, nothing else changes
-            int cg[4] = {0, 0, 0, 0}, cd[4] = {0, 0, 0, 0};
-            for (int il = 0; il < c_.n_phys; ++il) { ++cg[layer_gu_class_[il] & 3]; ++cd[layer_dn_class_[il] & 3]; }
-            std::fprintf(stderr, "[ink-hip] expert codec classes over %d layers: gate_up S_K %d / SF4 %d / MX8 %d / other (GGUF or mixed) %d; down S_K %d / SF4 %d / MX8 %d / other %d\n",
-                         (int)c_.n_phys, cg[0], cg[1], cg[2], cg[3], cd[0], cd[1], cd[2], cd[3]);
+            int cg[4] = {0, 0, 0, 0}, cd[4] = {0, 0, 0, 0}, n_sk_sf4 = 0;
+            for (int il = 0; il < c_.n_phys; ++il) { ++cg[layer_gu_class_[il] & 3]; ++cd[layer_dn_class_[il] & 3]; n_sk_sf4 += (layer_sk_sf4_[il] != 0) ? 1 : 0; }
+            std::fprintf(stderr, "[ink-hip] expert codec classes over %d layers: gate_up S_K %d / SF4 %d / MX8 %d / other (GGUF or mixed) %d; down S_K %d / SF4 %d / MX8 %d / other %d (sk_sf4=%d/%d)\n",
+                         (int)c_.n_phys, cg[0], cg[1], cg[2], cg[3], cd[0], cd[1], cd[2], cd[3], n_sk_sf4, (int)c_.n_phys);
         }
         if (ep2_active_) {
             std::fprintf(stderr,
@@ -2561,20 +2578,62 @@ public:
                     (void)alloc_gpu_buffer(r9700_->d_tree16_taps_win[k], 16u * static_cast<size_t>(D) * sizeof(float), false);
                 }
             }
-            // 5. Pre-grow SWA & Global KV pools at init on single/low-concurrency R9700 so grow_pool NEVER stalls mid-prefill or mid-decode!
+            // 5. Pre-grow SWA & Global KV pools at init on single/low-concurrency R9700/RX9070 so grow_pool NEVER stalls or fragments WDDM heap mid-run!
             if (r9700_v2() && max_slots_ <= 4 && !mem_info_.is_uma) {
                 (void)hipMemGetInfo(&free_now, &tot_now);
                 const size_t elem_b = is_fp8 ? 1u : 2u;
                 const size_t sc_b   = is_fp8 ? (static_cast<size_t>(kKvPageTokens) * sizeof(float) * 2u) : 0u;
                 const size_t page_tot_b = static_cast<size_t>(kKvPageTokens) * kv_dim * elem_b * 2u + sc_b;
-                const size_t tot_pages =
-                    static_cast<size_t>(c_.n_swa_visits) * max_slots_ * max_swa_pages +
-                    static_cast<size_t>(c_.n_global_visits) * max_slots_ * max_glob_pages;
-                const size_t full_kv_b = tot_pages * page_tot_b;
-                if (free_now >= full_kv_b + (2560ULL << 20)) {
+                const size_t swa_kv_b =
+                    static_cast<size_t>(c_.n_swa_visits) * max_slots_ * max_swa_pages * page_tot_b;
+                const bool is_rx9070 = r9700_->cfg.rx9070_16g;
+                const size_t pregrow_headroom = is_rx9070
+                    ? (static_cast<size_t>(std::max(256, r9700::detail::parse_env_int("STRATA_INK_RX9070_KV_PREGROW_HEADROOM_MIB", 1024))) << 20)
+                    : (2560ULL << 20);
+                const int pregrow_glob_cap = is_rx9070
+                    ? std::max(0, r9700::detail::parse_env_int("STRATA_INK_RX9070_KV_PREGROW_MAX_PAGES", 512))
+                    : (max_slots_ * max_glob_pages);
+                const int grow_step = is_rx9070
+                    ? std::max(0, r9700::detail::parse_env_int("STRATA_INK_RX9070_KV_GROW_STEP", 64))
+                    : 0;
+                if (is_rx9070 && grow_step > 0) {
+                    for (auto& p : glob_pools_) p.max_grow_step = grow_step;
+                }
+                const int target_glob_pages = is_rx9070
+                    ? std::min(max_slots_ * max_glob_pages, pregrow_glob_cap)
+                    : (max_slots_ * max_glob_pages);
+                const size_t target_kv_b = swa_kv_b +
+                    static_cast<size_t>(c_.n_global_visits) * target_glob_pages * page_tot_b;
+                int grown_swa = 0;
+                int grown_glob = 0;
+                if (free_now >= target_kv_b + pregrow_headroom) {
                     std::string gerr;
-                    for (auto& p : swa_pools_)  (void)p.grow_pool(max_slots_ * max_swa_pages, stream_, gerr, 0);
-                    for (auto& p : glob_pools_) (void)p.grow_pool(max_slots_ * max_glob_pages, stream_, gerr, 0);
+                    for (auto& p : swa_pools_) (void)p.grow_pool(max_slots_ * max_swa_pages, stream_, gerr, 0);
+                    grown_swa = max_slots_ * max_swa_pages;
+                    if (target_glob_pages > 0) {
+                        for (auto& p : glob_pools_) (void)p.grow_pool(target_glob_pages, stream_, gerr, 0);
+                        grown_glob = target_glob_pages;
+                    }
+                } else if (is_rx9070 && free_now > swa_kv_b + pregrow_headroom) {
+                    std::string gerr;
+                    for (auto& p : swa_pools_) (void)p.grow_pool(max_slots_ * max_swa_pages, stream_, gerr, 0);
+                    grown_swa = max_slots_ * max_swa_pages;
+                    const size_t avail_glob = free_now - swa_kv_b - pregrow_headroom;
+                    const size_t per_glob_step = static_cast<size_t>(std::max(1, c_.n_global_visits)) * page_tot_b;
+                    const int fit_glob_pages = static_cast<int>(std::min<size_t>(
+                        static_cast<size_t>(target_glob_pages), avail_glob / per_glob_step));
+                    if (fit_glob_pages >= 16) {
+                        for (auto& p : glob_pools_) (void)p.grow_pool(fit_glob_pages, stream_, gerr, 0);
+                        grown_glob = fit_glob_pages;
+                    }
+                }
+                if (is_rx9070) {
+                    const double used_mib =
+                        (static_cast<double>(grown_swa) * c_.n_swa_visits +
+                         static_cast<double>(grown_glob) * c_.n_global_visits) * page_tot_b / 1048576.0;
+                    std::fprintf(stderr,
+                                 "[ink-hip] RX9070-16G KV pre-grow: swa=%d glob=%d/%d pages (%.0f MiB, free_before=%.0f MiB, grow_step=%d)\n",
+                                 grown_swa, grown_glob, max_slots_ * max_glob_pages, used_mib, free_now / 1048576.0, grow_step);
                 }
             }
             (void)hipStreamSynchronize(stream_);
@@ -3852,7 +3911,8 @@ public:
         if (max_pos < 2048) return 0ULL;
         if (max_pos < 8192) return 1ULL;
         if (max_pos < 16384) return 2ULL;
-        return 3ULL;
+        if (max_pos < 32768) return 3ULL;
+        return 4ULL;
     }
 
     uint64_t r9700_scratch_gen_mix() const noexcept {
@@ -3861,12 +3921,17 @@ public:
 
     static int r9700_pick_gqa_splits(int B, int max_pos, bool is_swa, int swa_win) noexcept {
         if (B > 256) return 1;
+        static const int gqa_splits_ovr = r9700::detail::parse_env_int("STRATA_INK_R9700_GQA_SPLITS", 0);
+        if (gqa_splits_ovr > 0 && !is_swa && B <= 4 && max_pos >= 16384) {
+            return std::clamp(gqa_splits_ovr, 1, 64);
+        }
         const int eff_keys = is_swa ? std::min(max_pos + 1, swa_win) : (max_pos + 1);
         if (B >= 64 && eff_keys <= 1024) return 1;
         if (B > 16) return (eff_keys <= 2048) ? 2 : 4;
         if (is_swa || max_pos < 2048) return (B <= 2) ? 8 : ((B <= 8) ? 4 : 2);
         if (max_pos < 8192) return (B <= 4) ? 16 : 8;
         if (max_pos < 16384) return (B <= 8) ? 16 : 8;
+        if (max_pos >= 32768 && !is_swa) return (B <= 4) ? 64 : ((B <= 8) ? 32 : 16);
         return (B <= 8) ? 32 : 16;
     }
 
@@ -3883,9 +3948,9 @@ public:
         std::string werr;
         const int pre_B = std::min(max_ctx, std::max(512, guard_.max_prefill_chunk));
         if (!ensure_batch_scratch(pre_B, werr)) return;
-        (void)r9700_->ensure_q8_act(std::min(max_ctx, 16384));
+        (void)r9700_->ensure_q8_act(std::min(max_ctx, r9700_->cfg.rx9070_16g ? pre_B : 16384));
         if (r9700_->cfg.gqa4_attn || r9700_->cfg.fused_rel_attn) (void)r9700_->ensure_r_clip(pre_B, c_.n_head);
-        if (r9700_->cfg.gqa4_attn) (void)r9700_->ensure_gqa_part(256, c_.n_head);
+        if (r9700_->cfg.gqa4_attn) (void)r9700_->ensure_gqa_part(r9700_->cfg.rx9070_16g ? 16 : 256, c_.n_head);
         (void)r9700_->ensure_scr_cand(64);
         (void)r9700_->ensure_cand_cap(64);
 
@@ -9318,7 +9383,7 @@ private:
                 } else {
                     float* gqa_part = reinterpret_cast<float*>(r9700_->d_gqa_part.dev_ptr);
                     if (c_.n_head == 24) {
-                        if (B == 1 && !is_swa && max_batch_pos >= 16384) {
+                        if (r9700_->cfg.b1_wmma_attn && B == 1 && !is_swa && max_batch_pos >= 16384) {
                             if (is_fp8) {
                                 r9700::k_r9700_flash_gqa4_wmma16_part<true, false, 3, 1><<<dim3(c_.n_kv, 1, n_splits), 128, 0, stream_>>>(
                                     q, r_clip, rpt, sinks, nullptr, sids_d, pos_dev,
@@ -9571,14 +9636,20 @@ private:
             }
 
             // MoE sublayer: fused single-read 576-thread AttnRes+mlp_norm + Q8 LoopCtrl + Q8 Router (0 ACQ_REL flushes!)
+            const bool layer_is_sf4_mx8 =
+                ((layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                 layer_dn_class_[ip] == layer_gu_class_[ip]);
+            const bool layer_is_sk_fast =
+                (r9700_v2() && r9700_->cfg.sk_q8_moe && !exact_rows_ && !ep2_active_ && layer_all_gpu_[ip] &&
+                 !layer_is_sf4_mx8 && layer_sk_sf4_[ip] != 0 &&
+                 D == 2304 && c_.inter == 1152 && c_.n_experts == 128 && c_.top_k == 8);
             const bool use_r9700_fast_rq =
-                (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ && !ep2_active_ &&
+                (r9700_v2() && (r9700_->cfg.kcoal_moe || layer_is_sk_fast) && !exact_rows_ && !ep2_active_ &&
                  layer_all_gpu_[ip] && B <= 256 && D == 2304 && c_.n_experts == 128 && c_.top_k == 8 &&
                  c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                  (r9700_->q8_router_ready || trunk_bf16_.count(p + ".mlp.gate.weight") > 0) &&
-                 (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
-                 layer_dn_class_[ip] == layer_gu_class_[ip]);
-            const bool r9700_direct_b = use_r9700_fast_rq ? (B == 1) : (B <= 4);
+                 (layer_is_sf4_mx8 || layer_is_sk_fast));
+            const bool r9700_direct_b = (use_r9700_fast_rq && layer_is_sf4_mx8) ? (B == 1) : (B <= 4);
             bool fused_router_f16 = false;
             bool r9700_mlpin_q8_done = false;
             if (use_r9700_fast_rq) {
@@ -9733,7 +9804,7 @@ private:
                 }
                 dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
                 r9700_defer_topk_dir = false;
-                r9700_defer_topk_hyb = (!tail_a.on && B >= 2 && B <= 15 && !ep2_active_ && layer_all_gpu_[ip] &&
+                r9700_defer_topk_hyb = (layer_is_sf4_mx8 && !tail_a.on && B >= 2 && B <= 15 && !ep2_active_ && layer_all_gpu_[ip] &&
                                         c_.top_k == 8 && c_.n_experts == 128 && r9700_->d_moe_small_eids.dev_ptr != nullptr);
                 if (!r9700_defer_topk_dir && !r9700_defer_topk_hyb) {
                     r9700::k_r9700_router_topk8_w32<<<B, 32, 0, stream_>>>(rlog, gb, tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
@@ -9831,15 +9902,58 @@ private:
                                                D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                                (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                                layer_dn_class_[ip] == layer_gu_class_[ip]);
+                const bool use_r9700_sk_dir = (layer_is_sk_fast && !exact_rows_ && !use_r9700_q8_dir);
                 if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1)) {
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 }
-                const bool use_nt = (!use_r9700_q8_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
+                const bool use_nt = (!use_r9700_q8_dir && !use_r9700_sk_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
                                      (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                      (layer_dn_class_[ip] == 1 || layer_dn_class_[ip] == 2));
                 float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
                 bool r9700_w2_fused_done = false;
-                if (use_r9700_q8_dir) {
+                if (use_r9700_sk_dir) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                    if (!r9700_mlpin_q8_done) {
+                        r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
+                            mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
+                    }
+                    pmark(6);
+                    r9700::k_r9700_moe_direct_w13_sk_q8<<<dim3((c_.inter + 15) / 16, B * c_.top_k), 256, 0, stream_>>>(
+                        d_exps, tk_i, xq, xs, xp,
+                        reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                        reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                        reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        B, c_.top_k, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                    pmark(7);
+                    static const bool keep_ypart_dbg_sk = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
+                    if (B <= 4 && !(visit == 0 && keep_ypart_dbg_sk)) {
+                        if (all_distinct_slots && rec_slot < 0) {
+                            const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                            r9700::k_r9700_moe_direct_w2_sk_fused_256cta<true><<<dim3(256, B), 256, 0, stream_>>>(
+                                d_exps, tk_i, tk_w,
+                                reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                nullptr, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                                reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
+                                cur, B, D, c_.inter);
+                            fused_moe_post = true;
+                        } else {
+                            r9700::k_r9700_moe_direct_w2_sk_fused_256cta<false><<<dim3(256, B), 256, 0, stream_>>>(
+                                d_exps, tk_i, tk_w,
+                                reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                moeout, nullptr, nullptr, nullptr, nullptr, B, D, c_.inter);
+                        }
+                        r9700_w2_fused_done = true;
+                    } else {
+                        k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
+                } else if (use_r9700_q8_dir) {
                     int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
                     float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
                     float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
@@ -12172,19 +12286,27 @@ private:
             }
 
             // MoE sublayer (fused AttnRes + mlp_norm + Q8_pin/FP16 quant on R9700 FAST!)
+            const bool layer_is_sf4_mx8 =
+                ((layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                 layer_dn_class_[ip] == layer_gu_class_[ip]);
+            const bool layer_is_sk_fast =
+                (r9700_v2() && r9700_->cfg.sk_q8_moe && !exact_rows_ && layer_all_gpu_[ip] &&
+                 !layer_is_sf4_mx8 && layer_sk_sf4_[ip] != 0 &&
+                 D == 2304 && c_.inter == 1152 && c_.n_experts == 128 && c_.top_k == 8);
+            const bool layer_is_sk_kcoal =
+                (layer_is_sk_fast && r9700_->cfg.kcoal_moe && B >= 3 && B <= 8 &&
+                 r9700_->d_moe_small_eids.dev_ptr != nullptr && r9700_->d_moe_tiles.dev_ptr != nullptr);
             const bool r9700_tree_compact_f16 = (r9700_v2() && !exact_rows_ && B >= 3 &&
                                                  r9700_->d_moe_tiles.dev_ptr != nullptr &&
-                                                 (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
-                                                 layer_dn_class_[ip] == layer_gu_class_[ip]);
+                                                 (layer_is_sf4_mx8 || layer_is_sk_kcoal));
             const bool use_direct_moe = !r9700_tree_compact_f16 && (B <= 6 || exact_rows_);
             const HipTailArgs tail_a = hip_tail_args(visit, use_direct_moe);
             const bool use_r9700_fast_rq =
-                (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
+                (r9700_v2() && (r9700_->cfg.kcoal_moe || layer_is_sk_fast) && !exact_rows_ &&
                  B <= 16 && D == 2304 && c_.n_experts == 128 && c_.top_k == 8 &&
                  c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                  (r9700_->q8_router_ready || trunk_bf16_.count(p + ".mlp.gate.weight") > 0) &&
-                 (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
-                 layer_dn_class_[ip] == layer_gu_class_[ip]);
+                 (layer_is_sf4_mx8 || layer_is_sk_fast));
             bool fused_router_f16 = false;
             bool r9700_mlpin_q8_done = false;
             if (use_r9700_fast_rq) {
@@ -12367,15 +12489,45 @@ private:
                                                D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                                (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                                layer_dn_class_[ip] == layer_gu_class_[ip]);
+                const bool use_r9700_sk_dir = (layer_is_sk_fast && !exact_rows_ && !use_r9700_q8_dir);
                 if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1)) {
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 }
-                const bool use_nt = (!use_r9700_q8_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
+                const bool use_nt = (!use_r9700_q8_dir && !use_r9700_sk_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
                                      (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                      (layer_dn_class_[ip] == 1 || layer_dn_class_[ip] == 2));
                 float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
                 bool r9700_tree_w2_fused = false;
-                if (use_r9700_q8_dir) {
+                if (use_r9700_sk_dir) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                    if (!r9700_mlpin_q8_done) {
+                        r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
+                            mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
+                    }
+                    pm(6);
+                    r9700::k_r9700_moe_direct_w13_sk_q8<<<dim3((c_.inter + 15) / 16, B * c_.top_k), 256, 0, stream_>>>(
+                        d_exps, tk_i, xq, xs, xp,
+                        reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                        reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                        reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        B, c_.top_k, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                    pm(7);
+                    static const bool keep_tree_ypart_dbg_sk = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
+                    if (B <= 2 && !(visit == 0 && keep_tree_ypart_dbg_sk)) {
+                        r9700::k_r9700_moe_direct_w2_sk_fused_256cta<false><<<dim3(256, B), 256, 0, stream_>>>(
+                            d_exps, tk_i, tk_w,
+                            reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                            reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                            moeout, nullptr, nullptr, nullptr, nullptr, B, D, c_.inter);
+                        r9700_tree_w2_fused = true;
+                    } else {
+                        k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
+                } else if (use_r9700_q8_dir) {
                     int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
                     float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
                     float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
@@ -12496,7 +12648,7 @@ private:
                 const bool use_tree_kcoal = (r9700_tree_compact_f16 && r9700_->cfg.kcoal_moe &&
                                              D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                              r9700_->d_moe_small_eids.dev_ptr != nullptr);
-                if (!fused_router_f16 && !(use_tree_kcoal && layer_gu_class_[ip] == 1)) {
+                if (!fused_router_f16 && !(use_tree_kcoal && (layer_gu_class_[ip] == 1 || layer_is_sk_kcoal))) {
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 }
                 if (use_tree_kcoal) {
@@ -12509,7 +12661,7 @@ private:
                     int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
                     float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
                     const bool is_sf4 = (layer_gu_class_[ip] == 1);
-                    if (is_sf4 && !r9700_mlpin_q8_done) {
+                    if ((is_sf4 || layer_is_sk_kcoal) && !r9700_mlpin_q8_done) {
                         r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
                             mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
                     }
@@ -12547,7 +12699,10 @@ private:
                             r9700::k_r9700_moe_build_hybrid_queues<4><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
                         }
                         pm(6);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w13_kcoal_sk<4><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, aq, ad, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w13_kcoal<1, 4><<<g_k13, 256, 0, stream_>>>(
                                 d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
                         } else {
@@ -12555,7 +12710,10 @@ private:
                                 d_exps, d_off, d_btk, small_eids, meta, nullptr, nullptr, nullptr, mlpf16, nullptr, nullptr, d_act, D, c_.inter, -1, c_.situ_beta, c_.situ_lb);
                         }
                         pm(7);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w2_kcoal_sk<4><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, d_by, D, c_.inter);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w2_kcoal<1, 4><<<g_k2, 256, 0, stream_>>>(
                                 d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
                         } else {
@@ -12571,11 +12729,14 @@ private:
                         }
                         uint8_t* xf = reinterpret_cast<uint8_t*>(sc_x_q8_.dev_ptr);
                         float*   xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
-                        if (B > 8) {
+                        if (!layer_is_sk_kcoal && B > 8) {
                             r9700::k_r9700_quant_f32_to_fp8_32<<<(B * (D >> 5) + 31) / 32, 256, 0, stream_>>>(mlpin, xf, xd, B * (D >> 5));
                         }
                         pm(6);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w13_kcoal_sk<8><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, aq, ad, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w13_kcoal<1, 8><<<g_k13, 256, 0, stream_>>>(
                                 d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
                             if (B > 8) {
@@ -12591,7 +12752,10 @@ private:
                             }
                         }
                         pm(7);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w2_kcoal_sk<8><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, d_by, D, c_.inter);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w2_kcoal<1, 8><<<g_k2, 256, 0, stream_>>>(
                                 d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
                             if (B > 8) {
@@ -14660,6 +14824,7 @@ private:
     std::vector<bool> layer_all_gpu_;
     std::vector<uint8_t> layer_gu_class_;
     std::vector<uint8_t> layer_dn_class_;
+    std::vector<uint8_t> layer_sk_sf4_;
     size_t vram_experts_loaded_ = 0;
     size_t ram_experts_loaded_ = 0;
 

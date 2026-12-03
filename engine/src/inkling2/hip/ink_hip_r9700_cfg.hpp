@@ -11,6 +11,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -21,7 +22,8 @@
 namespace strata::inkling2::hip::r9700 {
 
 struct Config {
-    bool enabled = false;        // Master gate passed (env ON + verified real R9700 32GB on this ordinal)
+    bool enabled = false;        // Master gate passed (env ON + verified real R9700 32GB or RX9070 16GB on this ordinal)
+    bool rx9070_16g = false;     // Opt-in 16 GB WDDM-safe RX 9070 / RX 9070 XT (gfx1201) profile via STRATA_INK_RX9070=1
     bool exact = false;          // STRATA_INK_R9700_EXACT=1 -> 100% lossless bit-identical to OFF at temp=0
     bool fp8_trunk = false;      // FAST only: per-row FP8_E4M3FN dense trunk + 383 TF wmma_fp8_f32 / hipBLASLt FP8. Dead when the Q8 trunk built (q8_trunk_ready): the BF16 trunk it would convert is freed, so this is only the fallback
     bool fp8_moe = false;        // FAST only: native gfx1201 wmma_fp8_f32 SF4/MX8 MoE + BM=16 persistent queue
@@ -47,6 +49,8 @@ struct Config {
     bool kcoal_moe = false;      // FAST only: hybrid K-coalesced m_e<=8 active-expert MoE + per-32 FP8 WMMA MoE
     bool q4_screen = false;      // FAST only: full-200K Q4_g32 unembed screen (2 candidates per 832-id slice, 512 in all) + S6_K rescore of those. Greedy rows and drafting only: a sampling row takes the exact rows
     bool df2_fast = false;       // FAST only: R9700 DFlash 2 fast path (concat wg/wu, v_perm SF4, Q4 head, C64 batch)
+    bool sk_q8_moe = false;      // FAST only (default ON in rx9070_16g): RDNA4 sdot4_i32 Q8/S2_K/S3_K MoE path for S_K layers
+    bool b1_wmma_attn = true;    // FAST only (default OFF in rx9070_16g): B=1 WMMA-16 Split-KV vs register gqa4_splitkv_part >=16K
     int  prefill_chunk = 0;      // FAST prefill chunk: 16384 for one user (was 8192 in 0.2.23), 2048 for --parallel 2.. unless STRATA_INK_R9700_CHUNK is set (then up to 16384 at >= 16). DEFAULT set: 8192 / 2048 / 512 at 1 / 2..15 / 16+ slots (backend rule, VRAM guard at one slot after the load). EXACT: 0 = the baseline 512
     int  bspec_k = 2;            // Batched C64 lookahead K in {1, 2}
     bool fast_kernels = false;   // The opt-in fast kernel set was asked for (--fast-kernels / STRATA_INK_FAST_KERNELS=1, or STRATA_INK_R9700=1 as its older name): the six switches below default to ON
@@ -102,6 +106,11 @@ inline bool exact_env_on() noexcept {
     return on;
 }
 
+inline bool rx9070_env_on() noexcept {
+    static const bool on = parse_env_truthy("STRATA_INK_RX9070", false);
+    return on;
+}
+
 // Per-ordinal 0..15 hardware verification cache: 0 = unchecked, 1 = verified R9700, -1 = refused
 inline std::atomic<int8_t>& ordinal_state(int dev) noexcept {
     static std::atomic<int8_t> st[16]{};
@@ -113,11 +122,16 @@ inline std::atomic<int8_t>& ordinal_warned(int dev) noexcept {
     return w[dev & 15];
 }
 
+inline std::atomic<int8_t>& rx9070_ordinal_state(int dev) noexcept {
+    static std::atomic<int8_t> st[16]{};
+    return st[dev & 15];
+}
+
 }  // namespace detail
 
 // Fast zero-HIP-call check when master switch is OFF.
 inline bool master_requested() noexcept {
-    return detail::master_env_on();
+    return detail::master_env_on() || detail::rx9070_env_on();
 }
 
 // Strict per-ordinal real-card check for AMD Radeon AI PRO R9700 32GB (gfx1201, discrete, >= 28 GiB, >= 28 WGPs/CUs, name contains "R9700").
@@ -158,10 +172,80 @@ inline bool device_is_verified_r9700(int dev) noexcept {
     return ok;
 }
 
+inline bool device_is_verified_rx9070(int dev) noexcept {
+    if (!detail::rx9070_env_on()) return false;
+    if (dev < 0 || dev >= 16) return false;
+    int8_t s = detail::rx9070_ordinal_state(dev).load(std::memory_order_acquire);
+    if (s != 0) return s > 0;
+
+    hipDeviceProp_t dp{};
+    if (hipGetDeviceProperties(&dp, dev) != hipSuccess) {
+        (void)hipGetLastError();
+        detail::rx9070_ordinal_state(dev).store(-1, std::memory_order_release);
+        return false;
+    }
+
+    const bool arch_ok = strata::hip_uma::arch_is_exact(dp.gcnArchName, "gfx1201");
+    const bool discrete_ok = (dp.integrated == 0);
+    const bool cu_ok = (dp.multiProcessorCount >= 24);
+    const bool mem_ok = (static_cast<uint64_t>(dp.totalGlobalMem) >= (12ULL << 30));
+    const bool ok = arch_ok && discrete_ok && cu_ok && mem_ok;
+    detail::rx9070_ordinal_state(dev).store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
+
 inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
     Config cfg{};
-    if (!detail::master_env_on()) return cfg;
-    if (!device_is_verified_r9700(dev)) return cfg;
+    if (!master_requested()) return cfg;
+    const bool is_r9700 = detail::master_env_on() && device_is_verified_r9700(dev);
+    if (!is_r9700) {
+        if (!detail::rx9070_env_on() || !device_is_verified_rx9070(dev)) return cfg;
+        if (ep2_active && !(device_is_verified_rx9070(peer_dev) || device_is_verified_r9700(peer_dev))) {
+            return cfg;
+        }
+        cfg.enabled = true;
+        cfg.rx9070_16g = true;
+        cfg.exact = detail::exact_env_on();
+        cfg.fast_kernels = !cfg.exact;
+
+        cfg.nt_mall    = detail::parse_env_truthy("STRATA_INK_R9700_NT_MALL", false);
+        cfg.spec_opt   = detail::parse_env_truthy("STRATA_INK_R9700_SPEC", true);
+        cfg.async_ckpt = detail::parse_env_truthy("STRATA_INK_R9700_ASYNC_CKPT", false);
+        cfg.cand_rows  = detail::parse_env_truthy("STRATA_INK_R9700_CAND", true);
+
+        if (!cfg.exact) {
+            cfg.fixed_swa_ring = detail::parse_env_truthy("STRATA_INK_R9700_FIXED_SWA", false);
+            cfg.fp8_trunk      = detail::parse_env_truthy("STRATA_INK_R9700_FP8_TRUNK", false);
+            cfg.fp8_moe        = detail::parse_env_truthy("STRATA_INK_R9700_FP8_MOE", false);
+            cfg.tree_fp8_moe   = detail::parse_env_truthy("STRATA_INK_R9700_TREE_FP8_MOE", false);
+            cfg.fp8_decode     = detail::parse_env_truthy("STRATA_INK_R9700_FP8_DECODE", false);
+            cfg.fused_rel_attn = detail::parse_env_truthy("STRATA_INK_R9700_FUSED_ATTN", true);
+            cfg.q8_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q8_TRUNK", true);
+            cfg.q6_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q6_TRUNK", false);
+            cfg.q5_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q5_TRUNK", false);
+            cfg.q5_wo          = detail::parse_env_truthy("STRATA_INK_R9700_Q5_WO", false);
+            cfg.w2_1exp        = detail::parse_env_truthy("STRATA_INK_R9700_W2_1EXP", false);
+            cfg.mall_pin       = detail::parse_env_truthy("STRATA_INK_R9700_MALL_PIN", false);
+            cfg.sf4_trunk      = detail::parse_env_truthy("STRATA_INK_R9700_SF4_TRUNK", false);
+            cfg.q4_gvwo        = detail::parse_env_truthy("STRATA_INK_R9700_Q4_GVWO", false);
+            cfg.q4_gatea       = detail::parse_env_truthy("STRATA_INK_R9700_Q4_GATEA", false);
+            cfg.coda_sf4       = detail::parse_env_truthy("STRATA_INK_R9700_CODA_SF4", false);
+            cfg.gqa4_attn      = detail::parse_env_truthy("STRATA_INK_R9700_GQA4", true);
+            cfg.kcoal_moe      = detail::parse_env_truthy("STRATA_INK_R9700_KCOAL_MOE", true);
+            cfg.q4_screen      = detail::parse_env_truthy("STRATA_INK_R9700_Q4_SCREEN", true);
+            cfg.df2_fast       = detail::parse_env_truthy("STRATA_INK_R9700_DF2_FAST", true);
+            cfg.sk_q8_moe      = detail::parse_env_truthy("STRATA_INK_R9700_SK_Q8", true);
+            cfg.b1_wmma_attn   = detail::parse_env_truthy("STRATA_INK_R9700_B1_WMMA_ATTN", true);
+            cfg.prefill_chunk  = std::clamp(detail::parse_env_int("STRATA_INK_R9700_CHUNK", 1024), 512, 4096);
+            cfg.v2 = cfg.q8_trunk || cfg.gqa4_attn || cfg.kcoal_moe || cfg.q4_screen || cfg.df2_fast || cfg.coda_sf4 || cfg.sk_q8_moe;
+        } else {
+            cfg.prefill_chunk = 0;
+            cfg.fixed_swa_ring = false;
+            cfg.v2 = false;
+        }
+        cfg.bspec_k = std::max(1, std::min(3, detail::parse_env_int("STRATA_INK_R9700_BSPEC_K", 2)));
+        return cfg;
+    }
     if (ep2_active && !device_is_verified_r9700(peer_dev)) {
         if (detail::master_explicit() && detail::ordinal_warned(dev).exchange(1, std::memory_order_acq_rel) == 0) {
             std::fprintf(stderr, "[ink-hip] STRATA_INK_R9700=1 ignored under heterogeneous EP2 (GPU %d + GPU %d); running baseline\n",
@@ -213,6 +297,8 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
         cfg.kcoal_moe      = detail::parse_env_truthy("STRATA_INK_R9700_KCOAL_MOE", F);
         cfg.q4_screen      = detail::parse_env_truthy("STRATA_INK_R9700_Q4_SCREEN", F);
         cfg.df2_fast       = detail::parse_env_truthy("STRATA_INK_R9700_DF2_FAST", F);
+        cfg.sk_q8_moe      = detail::parse_env_truthy("STRATA_INK_R9700_SK_Q8", false);
+        cfg.b1_wmma_attn   = detail::parse_env_truthy("STRATA_INK_R9700_B1_WMMA_ATTN", true);
         cfg.prefill_chunk  = detail::parse_env_int("STRATA_INK_R9700_CHUNK", F ? 16384 : 8192);   // 8192: what 0.2.23 ran by default
         if (cfg.prefill_chunk < 512) cfg.prefill_chunk = 512;
         if (cfg.prefill_chunk > 16384) cfg.prefill_chunk = 16384;
