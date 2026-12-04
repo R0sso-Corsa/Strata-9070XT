@@ -9559,7 +9559,15 @@ private:
                     float* gqa_part = reinterpret_cast<float*>(r9700_->d_gqa_part.dev_ptr);
                     if (c_.n_head == 24) {
                         if (r9700_->cfg.b1_wmma_attn && B == 1 && !is_swa && max_batch_pos >= 16384) {
-                            if (is_fp8) {
+                            static const bool use_fp8_dec_attn = r9700::detail::parse_env_truthy("STRATA_INK_R9700_FP8_DEC_ATTN", true);
+                            if (is_fp8 && use_fp8_dec_attn && !exact_rows_ && mem_info_.gen == AmdGen::Rdna4) {
+                                r9700::k_r9700_flash_gqa4_wmma16_fp8_part<false, 3, 1><<<dim3(c_.n_kv, 1, n_splits), 128, 0, stream_>>>(
+                                    q, r_clip, rpt, sinks, nullptr, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    nullptr, nullptr, gqa_part, B, c_.n_head, c_.n_kv, n_splits, c_.rel_extent);
+                            } else if (is_fp8) {
                                 r9700::k_r9700_flash_gqa4_wmma16_part<true, false, 3, 1><<<dim3(c_.n_kv, 1, n_splits), 128, 0, stream_>>>(
                                     q, r_clip, rpt, sinks, nullptr, sids_d, pos_dev,
                                     reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
@@ -12342,10 +12350,18 @@ private:
                 int8_t* xq_ao = r9700_tree_quant_aout ? reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr) : nullptr;
                 float*  xs_ao = r9700_tree_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr) : nullptr;
                 float*  xp_ao = r9700_tree_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr) : nullptr;
+                static const bool use_fp8_dec_attn = r9700::detail::parse_env_truthy("STRATA_INK_R9700_FP8_DEC_ATTN", true);
                 if (c_.n_head == 24) {
                     if (use_shared_tree) {
                         const dim3 lg(c_.n_kv, (B + 4) / 5, n_splits);
-                        if (is_fp8) {
+                        if (is_fp8 && use_fp8_dec_attn && !exact_rows_ && mem_info_.gen == AmdGen::Rdna4) {
+                            r9700::k_r9700_flash_gqa4_wmma16_fp8_part<true, 3, 5><<<lg, 128, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, d_tm, nullptr, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, c_.rel_extent);
+                        } else if (is_fp8) {
                             r9700::k_r9700_flash_gqa4_wmma16_part<true, true, 3, 5><<<lg, 128, 0, stream_>>>(
                                 q, r_clip, rpt, sinks, d_tm, nullptr, pos_dev,
                                 reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
@@ -12383,7 +12399,14 @@ private:
                 } else {
                     if (use_shared_tree) {
                         const dim3 lg(c_.n_kv, (B + 3) / 4, n_splits);
-                        if (is_fp8) {
+                        if (is_fp8 && use_fp8_dec_attn && !exact_rows_ && mem_info_.gen == AmdGen::Rdna4) {
+                            r9700::k_r9700_flash_gqa4_wmma16_fp8_part<true, 4, 4><<<lg, 128, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, d_tm, nullptr, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, c_.rel_extent);
+                        } else if (is_fp8) {
                             r9700::k_r9700_flash_gqa4_wmma16_part<true, true, 4, 4><<<lg, 128, 0, stream_>>>(
                                 q, r_clip, rpt, sinks, d_tm, nullptr, pos_dev,
                                 reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
