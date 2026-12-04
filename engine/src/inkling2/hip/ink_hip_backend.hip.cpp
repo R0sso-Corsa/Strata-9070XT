@@ -8981,8 +8981,26 @@ private:
                     int8_t* xq_pf = r9700_pf_quant_aout ? reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr) : nullptr;
                     float*  xs_pf = r9700_pf_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr) : nullptr;
                     float*  xp_pf = r9700_pf_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr) : nullptr;
+                    static const bool use_fp8_pf_attn = r9700::detail::parse_env_truthy("STRATA_INK_R9700_FP8_PF_ATTN", true);
                     if (c_.n_head == 24) {
-                        if (is_fp8) {
+                        if (is_fp8 && use_fp8_pf_attn && !is_swa && mem_info_.gen == AmdGen::Rdna4 &&
+                            (batch.pos[0] >= 2048)) {
+                            if (r9700_pf_quant_aout) {
+                                r9700::k_r9700_flash_gqa4_prefill_fp8_wmma<3, true><<<g4grid, 384, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    k_chk, v_chk, pf_aout_dst, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, xq_pf, xs_pf, xp_pf);
+                            } else {
+                                r9700::k_r9700_flash_gqa4_prefill_fp8_wmma<3, false><<<g4grid, 384, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    k_chk, v_chk, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (is_fp8) {
                             if (r9700_pf_quant_aout) {
                                 r9700::k_r9700_flash_gqa4_prefill_fused<true, 3, true><<<g4grid, 384, 0, stream_>>>(
                                     q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
@@ -12310,7 +12328,8 @@ private:
                 pm(3);
                 const int tree_pos = (slot >= 0 && slot < max_slots_) ? slots_[slot].seq_len : 4096;
                 const bool use_shared_tree = (!is_swa && B >= 2 && tree_pos >= 2048);
-                const int base_splits = std::max(2, std::min(32, r9700_pick_gqa_splits(B, tree_pos, is_swa, c_.swa_win)));
+                const int max_tree_splits = (!is_swa && B <= 5 && tree_pos >= 49152) ? 64 : 32;
+                const int base_splits = std::max(2, std::min(max_tree_splits, r9700_pick_gqa_splits(B, tree_pos, is_swa, c_.swa_win)));
                 const int n_splits = use_shared_tree ? std::max(8, base_splits) : base_splits;
                 float* aout_dst = (!r9700_tree_quant_aout || (visit == 0 && keep_tree_aout_dbg)) ? aout : nullptr;
                 int8_t* xq_ao = r9700_tree_quant_aout ? reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr) : nullptr;
