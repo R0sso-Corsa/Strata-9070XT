@@ -40,18 +40,18 @@ Upstream Strata's fast RDNA4 path (`STRATA_INK_R9700`) gates on `>= 28 GiB` VRAM
 
 ## Measured Benchmarks (`Inkling-2-Mini-SQ-10.strata`, RX 9070 XT 16 GB, Windows WDDM)
 
-Optimized numbers: `--kv fp8 --fast-kernels --gen 128` on commit `8f684a77b`. **Pre-optimization** numbers: the unmodified upstream source build (`0.1.72`, `STRATA_INK_RX9070=0`, `--kv fp8 --draft off`, hipBLASLt on); see the notes below the table for the long-context baselines.
+Both builds measured on the same RX 9070 XT (Windows WDDM) with `--kv fp8 --gen 128`. **Upstream** = unmodified `main` @ `03bb4f48b` (default settings). **Optimized** = commit `8f684a77b` with `--fast-kernels`. Speedups are vs upstream in the same mode.
 
-| Context | Pre-Opt Prefill | Pre-Opt Decode | Plain Prefill (`--draft off`) | Plain Decode (`--draft off`) | DFlash 2 Prefill (`--draft auto`) | DFlash 2 Decode (`--draft auto`) |
+| Context | Upstream Plain Prefill | Optimized Plain Prefill | Upstream Plain Decode | Optimized Plain Decode | Upstream DFlash 2 Decode | Optimized DFlash 2 Decode |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **512** (`ctx=32K`) | 2,226.5 ppts | 70.7 tps | 2,009.2 ppts (0.25s) | **118.1 tps** (1.67×; `--parallel 4`: **311.5 tps** agg) | 2,222.7 ppts (0.23s) | 134.5 tps |
-| **4K** (`ctx=32K`) | 2,500.7 ppts | 69.9 tps | **3,591.4 ppts** (1.14s, 1.44×) | **113.8 tps** (1.63×) | 3,678.4 ppts (1.11s) | **198.2 tps** |
-| **16K** (`ctx=32K`) | 2,337.0 ppts | 45.9 tps | **3,607.4 ppts** (4.54s, 1.54×) | **111.6 tps** (2.43×) | — | — |
-| **32K** (`ctx=64K`) | ~1,800 ppts¹ | 34.2 tps | **3,377.8 ppts** (9.70s, ~1.9×) | **106.0 tps** (3.10×) | 3,365.3 ppts (9.74s) | **187.8 tps** |
-| **65K** (`ctx=96K`) | ~1,380 ppts¹ (~47.6s) | ~25 tps² | **2,925.6 ppts** (22.40s, ~2.1×) | **97.2 tps** (~3.9×) | 2,896.6 ppts (22.62s) | **152.9 tps** |
-| **128K** (`ctx=128K`) | ~1,160 ppts³ (~110s) | ~19.5 tps³ | **2,329.8 ppts** (54.94s, ~2.0×) | **84.7 tps** (~4.3×) | 2,318.1 ppts (55.22s) | **151.8 tps** |
+| **512** (`ctx=32K`) | 1,754.6 ppts (0.29s) | 2,009.2 ppts (0.25s, 1.15×) | 73.5 tps | **118.1 tps** (1.61×) | 73.5 tps | **134.5 tps** (1.83×) |
+| **4K** (`ctx=32K`) | 2,300.4 ppts (1.78s) | 3,591.4 ppts (1.14s, 1.56×) | 73.0 tps | **113.8 tps** (1.56×) | 72.0 tps | **198.2 tps** (2.75×) |
+| **16K** (`ctx=32K`) | 2,169.6 ppts (7.55s) | 3,607.4 ppts (4.54s, 1.66×) | 64.9 tps | **111.6 tps** (1.72×) | 64.9 tps | — |
+| **32K** (`ctx=64K`) | 1,923.6 ppts (17.03s) | 3,377.8 ppts (9.70s, 1.76×) | 58.1 tps | **106.0 tps** (1.82×) | 57.4 tps | **187.8 tps** (3.27×) |
+| **65K** (`ctx=96K`) | 1,557.6 ppts (42.07s) | 2,925.6 ppts (22.40s, 1.88×) | 36.6 tps | **97.2 tps** (2.66×) | 35.5 tps | **152.9 tps** (4.31×) |
+| **128K** (`ctx=128K`) | 964.7 ppts (132.68s) | 2,329.8 ppts (54.94s, 2.42×) | 24.6 tps | **84.7 tps** (3.44×) | 22.9 tps | **151.8 tps** (6.63×) |
 
-<sub>¹ The stock build was not run at 32K/65K with prefill timing; these are the first opt-in `RX9070=1` runs before any kernel work (1,804.4 ppts @ 32K, 1,377.1 ppts @ 65K), an upper bound for stock. ² Stock server log: ~24.7 tps at 86K context, ~41 tps at 52K. ³ Earliest filled-128K run (Step 8, before the attention and KV-residency work): 1,163.2 ppts / 19.5 tps; stock could not hold 128K without host spill. Stock had no DFlash 2 sidecar, so there's no DFlash 2 baseline; the stock DSpark drafter gave 63.6 tps at 512.</sub>
+<sub>Upstream loads the DFlash 2 drafter (`dflash2.safetensors`) but gives no speedup on a 16 GB RX 9070 XT, so its DFlash 2 decode matches its plain decode. Optimized DFlash 2 prefill: 2,222.7 / 3,678.4 / 3,365.3 / 2,896.6 / 2,318.1 ppts at 512 / 4K / 32K / 65K / 128K (upstream: 1,558.5 / 2,259.9 / 1,894.9 / 1,541.8 / 929.0). `--parallel 4` at 512: 311.5 tps aggregate optimized.</sub>
 
 **Verification gates (`8f684a77b`):** `--selfcheck` PASS · `ref32` Mean KLD `0.003165` (`96.77%` Top-1, `PPL 6.202`) · `ref512` KLD `0.000000` (`100%`) · `ref2048` KLD `0.000074` (`100%`) · `--spec-check 64` (`ref32`, `2K`) & `--spec-check 32` (`16K`) `identical`.
 
@@ -62,8 +62,9 @@ Optimized numbers: `--kv fp8 --fast-kernels --gen 128` on commit `8f684a77b`. **
 ```powershell
 cmake -S engine/src/inkling2 -B build-inkling-hip-win -G Ninja `
   -DCMAKE_BUILD_TYPE=Release `
-  -DSTRATA_ENABLE_HIP=ON `
-  -DCMAKE_HIP_ARCHITECTURES=gfx1201
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF `
+  -DSTRATA_HIP_ARCHS=gfx1201 `
+  -DSTRATA_ROCM_PATH=<path-to-rocm-sdk>
 cmake --build build-inkling-hip-win --target strata-inkling
 ```
 
