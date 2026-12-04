@@ -11847,9 +11847,165 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_direct_w2_fused_256cta(
 #endif
 }
 
-// Fast RDNA4 sdot4_i32 Direct MoE w13 + SiLU/SiTU + Dual Q8_g16 / FP16 Output for S2_K / S3_K / S_K Experts:
-// Grid: ((inter + 15) / 16, B * top_k), Block: 256 (32 rows/CTA = 16 inter pairs, 8 lanes/row)
-__global__ void __launch_bounds__(256, 2) k_r9700_moe_direct_w13_sk_q8(
+__device__ __forceinline__ uint16_t ld_u16_a2(const uint8_t* p) {
+    return *reinterpret_cast<const uint16_t*>(p);
+}
+
+__device__ __forceinline__ uint32_t ld_u32_a2(const uint8_t* p) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(p16[0]) | (static_cast<uint32_t>(p16[1]) << 16);
+}
+
+// Shuffle-free 4-byte-aligned superblock loaders for S2_K (70 B) and S3_K (102 B) with 8 contiguous lanes sl=0..7.
+template <bool ALIGN4>
+__device__ __forceinline__ void load_sk_s2_sb(
+    const uint8_t* __restrict__ blk, int sl, int sub,
+    float& w_eff, uint32_t& r0, uint32_t& r1) {
+#if INK_R9700_DEV
+    if constexpr (ALIGN4) {
+        const uint32_t h0 = *reinterpret_cast<const uint32_t*>(blk);
+        const uint16_t h1 = *reinterpret_cast<const uint16_t*>(blk + 4);
+        const uint32_t sc4 = (h0 >> 16) | (static_cast<uint32_t>(h1) << 16);
+        const float d_sb = static_cast<float>(__builtin_bit_cast(half_t, static_cast<uint16_t>(h0 & 0xFFFFu))) * (0.5f / 255.0f);
+        w_eff = d_sb * static_cast<float>((sc4 >> (sub * 8)) & 0xFFu);
+        const uint32_t* p4 = reinterpret_cast<const uint32_t*>(blk + 4 + sl * 8);
+        const uint32_t w0 = p4[0];
+        const uint32_t w1 = p4[1];
+        const uint32_t w2 = (sl < 7) ? p4[2] : static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(blk + 68));
+        r0 = (w0 >> 16) | (w1 << 16);
+        r1 = (w1 >> 16) | (w2 << 16);
+    } else {
+        const uint16_t d16 = *reinterpret_cast<const uint16_t*>(blk);
+        const uint32_t sc4 = *reinterpret_cast<const uint32_t*>(blk + 2);
+        const float d_sb = static_cast<float>(__builtin_bit_cast(half_t, d16)) * (0.5f / 255.0f);
+        w_eff = d_sb * static_cast<float>((sc4 >> (sub * 8)) & 0xFFu);
+        const uint32_t* p4 = reinterpret_cast<const uint32_t*>(blk + 6 + sl * 8);
+        r0 = p4[0];
+        r1 = p4[1];
+    }
+#else
+    (void)blk; (void)sl; (void)sub; w_eff = 0.0f; r0 = 0; r1 = 0;
+#endif
+}
+
+template <bool ALIGN4>
+__device__ __forceinline__ void load_sk_s3_sb(
+    const uint8_t* __restrict__ blk, int sl, int sub,
+    float& w_eff, uint32_t& l0, uint32_t& l1, uint32_t& hi) {
+#if INK_R9700_DEV
+    if constexpr (ALIGN4) {
+        const uint32_t h0 = *reinterpret_cast<const uint32_t*>(blk);
+        const uint16_t h1 = *reinterpret_cast<const uint16_t*>(blk + 4);
+        const uint32_t sc4 = (h0 >> 16) | (static_cast<uint32_t>(h1) << 16);
+        const float d_sb = static_cast<float>(__builtin_bit_cast(half_t, static_cast<uint16_t>(h0 & 0xFFFFu))) * (0.5f / 255.0f);
+        w_eff = d_sb * static_cast<float>((sc4 >> (sub * 8)) & 0xFFu);
+        const uint32_t* p4 = reinterpret_cast<const uint32_t*>(blk + 4 + sl * 8);
+        const uint32_t w0 = p4[0];
+        const uint32_t w1 = p4[1];
+        const uint32_t w2 = p4[2];
+        l0 = (w0 >> 16) | (w1 << 16);
+        l1 = (w1 >> 16) | (w2 << 16);
+        const uint32_t* h4 = reinterpret_cast<const uint32_t*>(blk + 68 + sl * 4);
+        const uint32_t hr0 = h4[0];
+        const uint32_t hr1 = (sl < 7) ? h4[1] : static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(blk + 100));
+        hi = (hr0 >> 16) | (hr1 << 16);
+    } else {
+        const uint16_t d16 = *reinterpret_cast<const uint16_t*>(blk);
+        const uint32_t sc4 = *reinterpret_cast<const uint32_t*>(blk + 2);
+        const float d_sb = static_cast<float>(__builtin_bit_cast(half_t, d16)) * (0.5f / 255.0f);
+        w_eff = d_sb * static_cast<float>((sc4 >> (sub * 8)) & 0xFFu);
+        const uint32_t* p4 = reinterpret_cast<const uint32_t*>(blk + 6 + sl * 8);
+        l0 = p4[0];
+        l1 = p4[1];
+        hi = *reinterpret_cast<const uint32_t*>(blk + 70 + sl * 4);
+    }
+#else
+    (void)blk; (void)sl; (void)sub; w_eff = 0.0f; l0 = 0; l1 = 0; hi = 0;
+#endif
+}
+
+__device__ __forceinline__ uint4 perm_u4_08412(uint4 v) {
+#if INK_R9700_DEV
+    const uint32_t a08 = __builtin_amdgcn_perm(v.z, v.x, 0x05010400u);
+    const uint32_t a2a = __builtin_amdgcn_perm(v.z, v.x, 0x07030602u);
+    const uint32_t b4c = __builtin_amdgcn_perm(v.w, v.y, 0x05010400u);
+    const uint32_t b6e = __builtin_amdgcn_perm(v.w, v.y, 0x07030602u);
+    return make_uint4(
+        __builtin_amdgcn_perm(b4c, a08, 0x05040100u),
+        __builtin_amdgcn_perm(b4c, a08, 0x07060302u),
+        __builtin_amdgcn_perm(b6e, a2a, 0x05040100u),
+        __builtin_amdgcn_perm(b6e, a2a, 0x07060302u));
+#else
+    return v;
+#endif
+}
+
+__device__ __forceinline__ int sum_i8x16(uint4 v) {
+    int s = sdot4_i32(0x01010101, static_cast<int>(v.x), 0);
+    s = sdot4_i32(0x01010101, static_cast<int>(v.y), s);
+    s = sdot4_i32(0x01010101, static_cast<int>(v.z), s);
+    return sdot4_i32(0x01010101, static_cast<int>(v.w), s);
+}
+
+__device__ __forceinline__ void unpack_s2_16_08412(uint32_t r, int& w0, int& w1, int& w2, int& w3) {
+#if INK_R9700_DEV
+    const uint32_t rs = __builtin_amdgcn_perm(r, r, 0x03010200u);
+    w0 = static_cast<int>(rs & 0x03030303u);
+    w1 = static_cast<int>((rs >> 2) & 0x03030303u);
+    w2 = static_cast<int>((rs >> 4) & 0x03030303u);
+    w3 = static_cast<int>((rs >> 6) & 0x03030303u);
+#else
+    (void)r; w0 = w1 = w2 = w3 = 0;
+#endif
+}
+
+__device__ __forceinline__ void unpack_s3_16_08412(uint32_t l, uint32_t hi16, int& w0, int& w1, int& w2, int& w3) {
+#if INK_R9700_DEV
+    const uint32_t ls = __builtin_amdgcn_perm(l, l, 0x03010200u);
+    w0 = static_cast<int>((ls & 0x03030303u) | ((hi16 << 2) & 0x0404u) | ((hi16 << 14) & 0x04040000u));
+    w1 = static_cast<int>(((ls >> 2) & 0x03030303u) | ((hi16 << 1) & 0x0404u) | ((hi16 << 13) & 0x04040000u));
+    w2 = static_cast<int>(((ls >> 4) & 0x03030303u) | (hi16 & 0x0404u) | ((hi16 << 12) & 0x04040000u));
+    w3 = static_cast<int>(((ls >> 6) & 0x03030303u) | ((hi16 >> 1) & 0x0404u) | ((hi16 << 11) & 0x04040000u));
+#else
+    (void)l; (void)hi16; w0 = w1 = w2 = w3 = 0;
+#endif
+}
+
+__device__ __forceinline__ int dot_s2_16_08412(uint32_t r, uint4 px) {
+    int w0, w1, w2, w3;
+    unpack_s2_16_08412(r, w0, w1, w2, w3);
+    int d = sdot4_i32(w0, static_cast<int>(px.x), 0);
+    d = sdot4_i32(w1, static_cast<int>(px.y), d);
+    d = sdot4_i32(w2, static_cast<int>(px.z), d);
+    return sdot4_i32(w3, static_cast<int>(px.w), d);
+}
+
+__device__ __forceinline__ int dot_s3_16_08412(uint32_t l, uint32_t hi16, uint4 px) {
+    int w0, w1, w2, w3;
+    unpack_s3_16_08412(l, hi16, w0, w1, w2, w3);
+    int d = sdot4_i32(w0, static_cast<int>(px.x), 0);
+    d = sdot4_i32(w1, static_cast<int>(px.y), d);
+    d = sdot4_i32(w2, static_cast<int>(px.z), d);
+    return sdot4_i32(w3, static_cast<int>(px.w), d);
+}
+
+__device__ __forceinline__ float extract_sk_pin_s2(uint32_t r0, uint32_t r1, int p_k) {
+    const uint32_t rw = (p_k < 16) ? r0 : r1;
+    const uint32_t lo2 = (rw >> ((p_k & 15) * 2)) & 3u;
+    return static_cast<float>(static_cast<int>(lo2 << 1) - 3);
+}
+
+__device__ __forceinline__ float extract_sk_pin_s3(uint32_t l0, uint32_t l1, uint32_t hi, int p_k) {
+    const uint32_t lw = (p_k < 16) ? l0 : l1;
+    const uint32_t lo2 = (lw >> ((p_k & 15) * 2)) & 3u;
+    const uint32_t hi1 = (hi >> p_k) & 1u;
+    return static_cast<float>(static_cast<int>((lo2 | (hi1 << 2)) << 1) - 7);
+}
+
+// Fast RDNA4 sdot4_i32 Direct MoE w13 + SiLU/SiTU + Dual Q8_g16 / Optional FP16 Output for S2_K / S3_K / S_K Experts:
+// Zero-LDS pure-VALU {0,8,4,12} weight decode + shuffle-free aligned 32b superblock loads.
+// Grid: ((inter + 15) / 16, B * top_k), Block: 128 (4 waves/CTA = 16 paired gate+up rows/CTA, 8 lanes/pair)
+__global__ void __launch_bounds__(128, 8) k_r9700_moe_direct_w13_sk_q8(
     const GpuExpertDesc* __restrict__ exps,
     const int32_t* __restrict__ topk_ids,
     const int8_t* __restrict__ X_q8,       // [B, D] (col pin_col zeroed!)
@@ -11857,7 +12013,7 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_direct_w13_sk_q8(
     const float* __restrict__ X_pin,       // [B] (exact X[b, pin_col])
     int8_t* __restrict__ act_q8,           // [B * top_k, inter]
     float* __restrict__ act_d16,           // [B * top_k, inter/16]
-    half_t* __restrict__ act_f16,          // [B * top_k, inter]
+    half_t* __restrict__ act_f16,          // [B * top_k, inter] or nullptr
     int B, int top_k, int D, int inter, int pin_col, float beta, float lb) {
 #if INK_R9700_DEV
     const int slot_k = blockIdx.y;
@@ -11868,194 +12024,246 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_direct_w13_sk_q8(
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
-    const int tid = threadIdx.x;
-    const int sub32 = tid >> 3;   // 0..31 (16 inter pairs per CTA)
-    const int sl = tid & 7;       // 0..7 (8 lanes per row)
+    const int tid = threadIdx.x;   // 0..127
+    const int pair16 = tid >> 3;   // 0..15 (16 inter pairs per CTA)
+    const int sl = tid & 7;        // 0..7  (8 lanes per pair)
     const int j_cta = blockIdx.x * 16;
     if (j_cta >= inter) return;
 
     __shared__ alignas(16) int8_t s_xq8[2304];
     __shared__ float s_xsc[72];
+    __shared__ int s_xsum16[144];
     __shared__ float s_xpin;
-    __shared__ uint32_t s_lut256[256];
-    __shared__ uint32_t s_s3_hi[16];
     __shared__ float s_act16[16];
+
+    const uint8_t* gu_ptr = desc.body + static_cast<size_t>(inter) * 2u;
+    const bool use_fast_sk = ((desc.gu_code == strata::inkling2::hip::CODE_S3_K ||
+                               desc.gu_code == strata::inkling2::hip::CODE_S2_K) &&
+                              D == 2304 && ((reinterpret_cast<uintptr_t>(gu_ptr) & 3u) == 0u));
 
     const int nb32 = D >> 5;
     {
         const uint4* src = reinterpret_cast<const uint4*>(X_q8 + static_cast<size_t>(b) * D);
         uint4* dst = reinterpret_cast<uint4*>(s_xq8);
-        for (int i = tid; i < (D >> 4); i += 256) dst[i] = src[i];
+        for (int i = tid; i < (D >> 4); i += 128) {
+            const uint4 v = src[i];
+            if (use_fast_sk) {
+                dst[i] = perm_u4_08412(v);
+                s_xsum16[i] = sum_i8x16(v);
+            } else {
+                dst[i] = v;
+            }
+        }
         if (tid < nb32) s_xsc[tid] = X_sc[static_cast<size_t>(b) * nb32 + tid];
         if (tid == 0) s_xpin = X_pin[b];
     }
-    if (desc.gu_code == strata::inkling2::hip::CODE_S2_K) {
-        uint32_t w = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int8_t v = static_cast<int8_t>(static_cast<int>(((tid >> (2 * k)) & 3u) << 1) - 3);
-            w |= static_cast<uint32_t>(static_cast<uint8_t>(v)) << (8 * k);
-        }
-        s_lut256[tid] = w;
-    } else if (desc.gu_code == strata::inkling2::hip::CODE_S3_K) {
-        uint32_t w = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const uint32_t lo = (static_cast<uint32_t>(tid) >> (2 * k)) & 3u;
-            w |= ((lo << 1) | 1u) << (8 * k);
-        }
-        s_lut256[tid] = w;
-        if (tid < 16) {
-            uint32_t h = 0;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                if (((tid >> k) & 1u) == 0u) h |= (0xF8u << (8 * k));
-            }
-            s_s3_hi[tid] = h;
-        }
-    }
     __syncthreads();
 
+    const int j = j_cta + pair16;
+    const int row_g = j * 2;
+    const int row_u = j * 2 + 1;
     const int N = 2 * inter;
-    const int row = j_cta * 2 + sub32;
-    float row_val = 0.0f;
-    if (desc.gu_code == strata::inkling2::hip::CODE_SF4) {
-        const float* hdr = reinterpret_cast<const float*>(desc.body);
-        const float outer = hdr[0] / hdr[1];
-        const float outer05 = outer * 0.5f;
-        const uint8_t* packed = desc.body + 16;
-        const uint8_t* scales = packed + static_cast<size_t>(N) * (D >> 1);
-        float acc = 0.0f;
-        float pin_term = 0.0f;
-        const int pin_blk = (pin_col >= 0 && pin_col < D) ? (pin_col >> 5) : -1;
-        if (row < N) {
-            const uint4* wp16 = reinterpret_cast<const uint4*>(packed + static_cast<size_t>(row) * (D >> 1));
-            const uint16_t* ws2 = reinterpret_cast<const uint16_t*>(scales + static_cast<size_t>(row) * (D >> 4));
+    float g_val = 0.0f;
+    float u_val = 0.0f;
+
+    if (j < inter) {
+        const bool pin_valid = (pin_col >= 0 && pin_col < D);
+        if (desc.gu_code == strata::inkling2::hip::CODE_SF4) {
+            const float* hdr = reinterpret_cast<const float*>(desc.body);
+            const float outer = hdr[0] / hdr[1];
+            const float outer05 = outer * 0.5f;
+            const uint8_t* packed = desc.body + 16;
+            const uint8_t* scales = packed + static_cast<size_t>(N) * (D >> 1);
+            const uint4* wpg = reinterpret_cast<const uint4*>(packed + static_cast<size_t>(row_g) * (D >> 1));
+            const uint4* wpu = reinterpret_cast<const uint4*>(packed + static_cast<size_t>(row_u) * (D >> 1));
+            const uint16_t* wsg = reinterpret_cast<const uint16_t*>(scales + static_cast<size_t>(row_g) * (D >> 4));
+            const uint16_t* wsu = reinterpret_cast<const uint16_t*>(scales + static_cast<size_t>(row_u) * (D >> 4));
+            const int pin_blk = pin_valid ? (pin_col >> 5) : -1;
+            const float xp = s_xpin;
+            float acc_g = 0.0f, acc_u = 0.0f;
+            float pin_g = 0.0f, pin_u = 0.0f;
             for (int blk = sl; blk < nb32; blk += 8) {
                 const uint4 a0 = *reinterpret_cast<const uint4*>(s_xq8 + (blk << 5));
                 const uint4 a1 = *reinterpret_cast<const uint4*>(s_xq8 + (blk << 5) + 16);
-                const uint4 w = wp16[blk];
-                const uint32_t sp2 = ws2[blk];
-                const float s0 = ue4m3_pos_f32(sp2 & 0xFFu);
-                const float s1 = ue4m3_pos_f32(sp2 >> 8);
+                const float xsc = s_xsc[blk];
+                const uint4 wg = wpg[blk];
+                const uint4 wu = wpu[blk];
+                const uint32_t spg = wsg[blk];
+                const uint32_t spu = wsu[blk];
+                const float sg0 = ue4m3_pos_f32(spg & 0xFFu), sg1 = ue4m3_pos_f32(spg >> 8);
+                const float su0 = ue4m3_pos_f32(spu & 0xFFu), su1 = ue4m3_pos_f32(spu >> 8);
                 if (blk == pin_blk) {
                     const int sub_c = pin_col & 31;
-                    const uint32_t ww = (sub_c < 8) ? w.x : ((sub_c < 16) ? w.y : ((sub_c < 24) ? w.z : w.w));
-                    const uint32_t nib = (ww >> ((sub_c & 7) * 4)) & 0xFu;
-                    pin_term = strata::inkling2::hip::sf4_e2m1_f32(nib) * ((sub_c < 16) ? s0 : s1) * outer * s_xpin;
+                    const uint32_t wwg = (sub_c < 8) ? wg.x : ((sub_c < 16) ? wg.y : ((sub_c < 24) ? wg.z : wg.w));
+                    const uint32_t wwu = (sub_c < 8) ? wu.x : ((sub_c < 16) ? wu.y : ((sub_c < 24) ? wu.z : wu.w));
+                    const int sh = (sub_c & 7) * 4;
+                    pin_g = strata::inkling2::hip::sf4_e2m1_f32((wwg >> sh) & 0xFu) * ((sub_c < 16) ? sg0 : sg1) * outer * xp;
+                    pin_u = strata::inkling2::hip::sf4_e2m1_f32((wwu >> sh) & 0xFu) * ((sub_c < 16) ? su0 : su1) * outer * xp;
                 }
-                uint32_t d0, d1, d2, d3, d4, d5, d6, d7;
-                sf4_u32_to_i8x8_perm(w.x, d0, d1);
-                sf4_u32_to_i8x8_perm(w.y, d2, d3);
-                sf4_u32_to_i8x8_perm(w.z, d4, d5);
-                sf4_u32_to_i8x8_perm(w.w, d6, d7);
-                int p0 = sdot4_i32(static_cast<int>(d0), static_cast<int>(a0.x), 0);
-                p0 = sdot4_i32(static_cast<int>(d1), static_cast<int>(a0.y), p0);
-                p0 = sdot4_i32(static_cast<int>(d2), static_cast<int>(a0.z), p0);
-                p0 = sdot4_i32(static_cast<int>(d3), static_cast<int>(a0.w), p0);
-                int p1 = sdot4_i32(static_cast<int>(d4), static_cast<int>(a1.x), 0);
-                p1 = sdot4_i32(static_cast<int>(d5), static_cast<int>(a1.y), p1);
-                p1 = sdot4_i32(static_cast<int>(d6), static_cast<int>(a1.z), p1);
-                p1 = sdot4_i32(static_cast<int>(d7), static_cast<int>(a1.w), p1);
-                acc = fmaf(static_cast<float>(p0) * s0 + static_cast<float>(p1) * s1, s_xsc[blk], acc);
+                uint32_t dg0, dg1, dg2, dg3, dg4, dg5, dg6, dg7;
+                uint32_t du0, du1, du2, du3, du4, du5, du6, du7;
+                sf4_u32_to_i8x8_perm(wg.x, dg0, dg1); sf4_u32_to_i8x8_perm(wg.y, dg2, dg3);
+                sf4_u32_to_i8x8_perm(wg.z, dg4, dg5); sf4_u32_to_i8x8_perm(wg.w, dg6, dg7);
+                sf4_u32_to_i8x8_perm(wu.x, du0, du1); sf4_u32_to_i8x8_perm(wu.y, du2, du3);
+                sf4_u32_to_i8x8_perm(wu.z, du4, du5); sf4_u32_to_i8x8_perm(wu.w, du6, du7);
+                int pg0 = sdot4_i32(static_cast<int>(dg0), static_cast<int>(a0.x), 0);
+                pg0 = sdot4_i32(static_cast<int>(dg1), static_cast<int>(a0.y), pg0);
+                pg0 = sdot4_i32(static_cast<int>(dg2), static_cast<int>(a0.z), pg0);
+                pg0 = sdot4_i32(static_cast<int>(dg3), static_cast<int>(a0.w), pg0);
+                int pg1 = sdot4_i32(static_cast<int>(dg4), static_cast<int>(a1.x), 0);
+                pg1 = sdot4_i32(static_cast<int>(dg5), static_cast<int>(a1.y), pg1);
+                pg1 = sdot4_i32(static_cast<int>(dg6), static_cast<int>(a1.z), pg1);
+                pg1 = sdot4_i32(static_cast<int>(dg7), static_cast<int>(a1.w), pg1);
+                int pu0 = sdot4_i32(static_cast<int>(du0), static_cast<int>(a0.x), 0);
+                pu0 = sdot4_i32(static_cast<int>(du1), static_cast<int>(a0.y), pu0);
+                pu0 = sdot4_i32(static_cast<int>(du2), static_cast<int>(a0.z), pu0);
+                pu0 = sdot4_i32(static_cast<int>(du3), static_cast<int>(a0.w), pu0);
+                int pu1 = sdot4_i32(static_cast<int>(du4), static_cast<int>(a1.x), 0);
+                pu1 = sdot4_i32(static_cast<int>(du5), static_cast<int>(a1.y), pu1);
+                pu1 = sdot4_i32(static_cast<int>(du6), static_cast<int>(a1.z), pu1);
+                pu1 = sdot4_i32(static_cast<int>(du7), static_cast<int>(a1.w), pu1);
+                acc_g = fmaf(static_cast<float>(pg0) * sg0 + static_cast<float>(pg1) * sg1, xsc, acc_g);
+                acc_u = fmaf(static_cast<float>(pu0) * su0 + static_cast<float>(pu1) * su1, xsc, acc_u);
             }
-        }
-        acc += __shfl_xor(acc, 4, 32);
-        acc += __shfl_xor(acc, 2, 32);
-        acc += __shfl_xor(acc, 1, 32);
-        row_val = acc * outer05;
-        if (pin_blk >= 0) {
-            const float p_lane = __shfl(pin_term, ((sub32 & 3) << 3) | (pin_blk & 7), 32);
-            if (sl == 0 && row < N) row_val += p_lane;
-        }
-    } else if (row < N) {
-        const uint8_t* gu_ptr = desc.body + static_cast<size_t>(inter) * 2u;
-        const int nsb = D >> 8;
-        const int sb_b = (desc.gu_code == strata::inkling2::hip::CODE_S2_K)
-            ? 70 : ((desc.gu_code == strata::inkling2::hip::CODE_S3_K) ? 102 : strata::inkling2::hip::sk_sb_bytes(desc.gu_code));
-        const uint8_t* wr = gu_ptr + static_cast<size_t>(row) * nsb * sb_b;
-        float acc = 0.0f;
-        if (sl == 0 && pin_col >= 0 && pin_col < D) {
+            acc_g = fmaf(acc_g, outer05, pin_g);
+            acc_u = fmaf(acc_u, outer05, pin_u);
+            acc_g += __shfl_xor(acc_g, 4, 32); acc_g += __shfl_xor(acc_g, 2, 32); acc_g += __shfl_xor(acc_g, 1, 32);
+            acc_u += __shfl_xor(acc_u, 4, 32); acc_u += __shfl_xor(acc_u, 2, 32); acc_u += __shfl_xor(acc_u, 1, 32);
+            g_val = acc_g;
+            u_val = acc_u;
+        } else {
+            const int nsb = D >> 8;
             const int p_sb = pin_col >> 8;
             const int p_off = pin_col & 255;
-            acc = fmaf(strata::inkling2::hip::decode_sk_w_f32(wr + static_cast<size_t>(p_sb) * sb_b, desc.gu_code, p_off),
-                       s_xpin, 0.0f);
-        }
-        for (int s = 0; s < nsb; ++s) {
-            const uint8_t* blk = wr + static_cast<size_t>(s) * sb_b;
-            const int g32 = s * 8 + sl;
+            const int p_sl = p_off >> 5;
+            const int p_k = p_off & 31;
             const int sub = sl >> 1;
-            const float eff = strata::inkling2::hip::decode_sk_sub_eff_i8(blk, desc.gu_code, sub) * s_xsc[g32];
-            const uint4 x0 = *reinterpret_cast<const uint4*>(s_xq8 + (g32 << 5));
-            const uint4 x1 = *reinterpret_cast<const uint4*>(s_xq8 + (g32 << 5) + 16);
-            int idot = 0;
-            if (desc.gu_code == strata::inkling2::hip::CODE_S2_K) {
-                const uint32_t r0 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + sl * 8);
-                const uint32_t r1 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + sl * 8 + 4);
-                idot = sdot4_i32(static_cast<int>(s_lut256[r0 & 0xFFu]), static_cast<int>(x0.x), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[(r0 >> 8) & 0xFFu]), static_cast<int>(x0.y), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[(r0 >> 16) & 0xFFu]), static_cast<int>(x0.z), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[r0 >> 24]), static_cast<int>(x0.w), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[r1 & 0xFFu]), static_cast<int>(x1.x), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[(r1 >> 8) & 0xFFu]), static_cast<int>(x1.y), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[(r1 >> 16) & 0xFFu]), static_cast<int>(x1.z), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[r1 >> 24]), static_cast<int>(x1.w), idot);
-            } else if (desc.gu_code == strata::inkling2::hip::CODE_S3_K) {
-                const uint32_t l0 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + sl * 8);
-                const uint32_t l1 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + sl * 8 + 4);
-                const uint32_t hi = strata::inkling2::hip::ld_u32_unaligned(blk + 70 + sl * 4);
-                idot = sdot4_i32(static_cast<int>(s_lut256[l0 & 0xFFu] | s_s3_hi[hi & 0xFu]), static_cast<int>(x0.x), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[(l0 >> 8) & 0xFFu] | s_s3_hi[(hi >> 4) & 0xFu]), static_cast<int>(x0.y), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[(l0 >> 16) & 0xFFu] | s_s3_hi[(hi >> 8) & 0xFu]), static_cast<int>(x0.z), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[l0 >> 24] | s_s3_hi[(hi >> 12) & 0xFu]), static_cast<int>(x0.w), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[l1 & 0xFFu] | s_s3_hi[(hi >> 16) & 0xFu]), static_cast<int>(x1.x), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[(l1 >> 8) & 0xFFu] | s_s3_hi[(hi >> 20) & 0xFu]), static_cast<int>(x1.y), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[(l1 >> 16) & 0xFFu] | s_s3_hi[(hi >> 24) & 0xFu]), static_cast<int>(x1.z), idot);
-                idot = sdot4_i32(static_cast<int>(s_lut256[l1 >> 24] | s_s3_hi[hi >> 28]), static_cast<int>(x1.w), idot);
+            const float xp = s_xpin;
+            float acc_g = 0.0f, acc_u = 0.0f;
+
+            if (use_fast_sk && desc.gu_code == strata::inkling2::hip::CODE_S3_K) {
+                const uint8_t* wg = gu_ptr + static_cast<size_t>(row_g) * 918u;
+                const uint8_t* wu = wg + 918u;
+                auto step_s3 = [&](auto even_tag, int s) {
+                    constexpr bool EVEN_S = decltype(even_tag)::value;
+                    const int g32 = s * 8 + sl;
+                    const float xsc = s_xsc[g32];
+                    const int xsum32 = s_xsum16[g32 * 2] + s_xsum16[g32 * 2 + 1];
+                    const uint4 x0 = *reinterpret_cast<const uint4*>(s_xq8 + (g32 << 5));
+                    const uint4 x1 = *reinterpret_cast<const uint4*>(s_xq8 + (g32 << 5) + 16);
+                    float eff_g, eff_u;
+                    uint32_t l0_g, l1_g, hi_g, l0_u, l1_u, hi_u;
+                    load_sk_s3_sb<EVEN_S>(wg + static_cast<size_t>(s) * 102u, sl, sub, eff_g, l0_g, l1_g, hi_g);
+                    load_sk_s3_sb<!EVEN_S>(wu + static_cast<size_t>(s) * 102u, sl, sub, eff_u, l0_u, l1_u, hi_u);
+                    if (pin_valid && s == p_sb && sl == p_sl) {
+                        acc_g = fmaf(extract_sk_pin_s3(l0_g, l1_g, hi_g, p_k) * eff_g, xp, acc_g);
+                        acc_u = fmaf(extract_sk_pin_s3(l0_u, l1_u, hi_u, p_k) * eff_u, xp, acc_u);
+                    }
+                    const int ig = 2 * (dot_s3_16_08412(l0_g, hi_g & 0xFFFFu, x0) + dot_s3_16_08412(l1_g, hi_g >> 16, x1)) - 7 * xsum32;
+                    const int iu = 2 * (dot_s3_16_08412(l0_u, hi_u & 0xFFFFu, x0) + dot_s3_16_08412(l1_u, hi_u >> 16, x1)) - 7 * xsum32;
+                    acc_g = fmaf(static_cast<float>(ig), eff_g * xsc, acc_g);
+                    acc_u = fmaf(static_cast<float>(iu), eff_u * xsc, acc_u);
+                };
+#pragma unroll
+                for (int s = 0; s < 8; s += 2) {
+                    step_s3(std::true_type{}, s);
+                    step_s3(std::false_type{}, s + 1);
+                }
+                step_s3(std::true_type{}, 8);
+            } else if (use_fast_sk && desc.gu_code == strata::inkling2::hip::CODE_S2_K) {
+                const uint8_t* wg = gu_ptr + static_cast<size_t>(row_g) * 630u;
+                const uint8_t* wu = wg + 630u;
+                auto step_s2 = [&](auto even_tag, int s) {
+                    constexpr bool EVEN_S = decltype(even_tag)::value;
+                    const int g32 = s * 8 + sl;
+                    const float xsc = s_xsc[g32];
+                    const int xsum32 = s_xsum16[g32 * 2] + s_xsum16[g32 * 2 + 1];
+                    const uint4 x0 = *reinterpret_cast<const uint4*>(s_xq8 + (g32 << 5));
+                    const uint4 x1 = *reinterpret_cast<const uint4*>(s_xq8 + (g32 << 5) + 16);
+                    float eff_g, eff_u;
+                    uint32_t r0_g, r1_g, r0_u, r1_u;
+                    load_sk_s2_sb<EVEN_S>(wg + static_cast<size_t>(s) * 70u, sl, sub, eff_g, r0_g, r1_g);
+                    load_sk_s2_sb<!EVEN_S>(wu + static_cast<size_t>(s) * 70u, sl, sub, eff_u, r0_u, r1_u);
+                    if (pin_valid && s == p_sb && sl == p_sl) {
+                        acc_g = fmaf(extract_sk_pin_s2(r0_g, r1_g, p_k) * eff_g, xp, acc_g);
+                        acc_u = fmaf(extract_sk_pin_s2(r0_u, r1_u, p_k) * eff_u, xp, acc_u);
+                    }
+                    const int ig = 2 * (dot_s2_16_08412(r0_g, x0) + dot_s2_16_08412(r1_g, x1)) - 3 * xsum32;
+                    const int iu = 2 * (dot_s2_16_08412(r0_u, x0) + dot_s2_16_08412(r1_u, x1)) - 3 * xsum32;
+                    acc_g = fmaf(static_cast<float>(ig), eff_g * xsc, acc_g);
+                    acc_u = fmaf(static_cast<float>(iu), eff_u * xsc, acc_u);
+                };
+#pragma unroll
+                for (int s = 0; s < 8; s += 2) {
+                    step_s2(std::true_type{}, s);
+                    step_s2(std::false_type{}, s + 1);
+                }
+                step_s2(std::true_type{}, 8);
             } else {
-                const int j0 = sl << 5;
-                for (int k = 0; k < 32; ++k) {
-                    idot += static_cast<int>(strata::inkling2::hip::decode_sk_w_i8(blk + 6, desc.gu_code, j0 + k)) *
-                            static_cast<int>(s_xq8[(g32 << 5) + k]);
+                const int sb_b = (desc.gu_code == strata::inkling2::hip::CODE_S2_K)
+                    ? 70 : ((desc.gu_code == strata::inkling2::hip::CODE_S3_K) ? 102 : strata::inkling2::hip::sk_sb_bytes(desc.gu_code));
+                const uint8_t* wg = gu_ptr + static_cast<size_t>(row_g) * nsb * sb_b;
+                const uint8_t* wu = wg + static_cast<size_t>(nsb) * sb_b;
+                if (sl == 0 && pin_valid) {
+                    acc_g = fmaf(strata::inkling2::hip::decode_sk_w_f32(wg + static_cast<size_t>(p_sb) * sb_b, desc.gu_code, p_off), xp, 0.0f);
+                    acc_u = fmaf(strata::inkling2::hip::decode_sk_w_f32(wu + static_cast<size_t>(p_sb) * sb_b, desc.gu_code, p_off), xp, 0.0f);
+                }
+                for (int s = 0; s < nsb; ++s) {
+                    const uint8_t* bg = wg + static_cast<size_t>(s) * sb_b;
+                    const uint8_t* bu = wu + static_cast<size_t>(s) * sb_b;
+                    const int g32 = s * 8 + sl;
+                    const float xsc = s_xsc[g32];
+                    const float eg = strata::inkling2::hip::decode_sk_sub_eff_i8(bg, desc.gu_code, sub) * xsc;
+                    const float eu = strata::inkling2::hip::decode_sk_sub_eff_i8(bu, desc.gu_code, sub) * xsc;
+                    int ig = 0, iu = 0;
+                    const int j0 = sl << 5;
+                    for (int k = 0; k < 32; ++k) {
+                        const int xv = static_cast<int>(s_xq8[(g32 << 5) + k]);
+                        ig += static_cast<int>(strata::inkling2::hip::decode_sk_w_i8(bg + 6, desc.gu_code, j0 + k)) * xv;
+                        iu += static_cast<int>(strata::inkling2::hip::decode_sk_w_i8(bu + 6, desc.gu_code, j0 + k)) * xv;
+                    }
+                    acc_g = fmaf(static_cast<float>(ig), eg, acc_g);
+                    acc_u = fmaf(static_cast<float>(iu), eu, acc_u);
                 }
             }
-            acc = fmaf(static_cast<float>(idot), eff, acc);
+            acc_g += __shfl_xor(acc_g, 4, 32); acc_g += __shfl_xor(acc_g, 2, 32); acc_g += __shfl_xor(acc_g, 1, 32);
+            acc_u += __shfl_xor(acc_u, 4, 32); acc_u += __shfl_xor(acc_u, 2, 32); acc_u += __shfl_xor(acc_u, 1, 32);
+            g_val = acc_g;
+            u_val = acc_u;
         }
-        acc += __shfl_xor(acc, 4, 32);
-        acc += __shfl_xor(acc, 2, 32);
-        acc += __shfl_xor(acc, 1, 32);
-        row_val = acc;
     }
 
-    const float up_val = __shfl_down(row_val, 8, 32);
-    if (sl == 0 && (sub32 & 1) == 0) {
-        const int j = j_cta + (sub32 >> 1);
-        float v = strata::inkling2::hip::situ_f32(row_val, up_val, beta, lb);
-        if (j < inter &&
-            desc.dn_code != strata::inkling2::hip::CODE_SF4 &&
-            desc.dn_code != strata::inkling2::hip::CODE_MX8 &&
-            desc.dn_code != strata::inkling2::hip::CODE_GGUF_RAW) {
-            const float sq = static_cast<float>(reinterpret_cast<const half_t*>(desc.body)[j]);
-            v /= sq;
+    if (sl == 0) {
+        float v = 0.0f;
+        if (j < inter) {
+            v = strata::inkling2::hip::situ_f32(g_val, u_val, beta, lb);
+            if (desc.dn_code != strata::inkling2::hip::CODE_SF4 &&
+                desc.dn_code != strata::inkling2::hip::CODE_MX8 &&
+                desc.dn_code != strata::inkling2::hip::CODE_GGUF_RAW) {
+                const float sq = static_cast<float>(reinterpret_cast<const half_t*>(desc.body)[j]);
+                v /= sq;
+            }
         }
-        s_act16[sub32 >> 1] = v;
+        s_act16[pair16] = v;
     }
     __syncthreads();
 
     if (tid < 16) {
-        const int j = j_cta + tid;
-        const float v = (j < inter) ? s_act16[tid] : 0.0f;
-        if (j < inter) act_f16[static_cast<size_t>(slot_k) * inter + j] = static_cast<half_t>(v);
+        const int j_out = j_cta + tid;
+        const float v = (j_out < inter) ? s_act16[tid] : 0.0f;
+        if (act_f16 != nullptr && j_out < inter) {
+            act_f16[static_cast<size_t>(slot_k) * inter + j_out] = static_cast<half_t>(v);
+        }
         float am = fabsf(v);
         am = fmaxf(am, __shfl_xor(am, 1, 32));
         am = fmaxf(am, __shfl_xor(am, 2, 32));
         am = fmaxf(am, __shfl_xor(am, 4, 32));
         am = fmaxf(am, __shfl_xor(am, 8, 32));
         const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
-        if (j < inter) {
+        if (j_out < inter) {
             int q = __float2int_rn(v * inv);
             q = q < -127 ? -127 : (q > 127 ? 127 : q);
-            act_q8[static_cast<size_t>(slot_k) * inter + j] = static_cast<int8_t>(q);
+            act_q8[static_cast<size_t>(slot_k) * inter + j_out] = static_cast<int8_t>(q);
         }
         const int g16 = static_cast<int>(blockIdx.x);
         if (tid == 0 && g16 < (inter >> 4)) {
@@ -12219,71 +12427,86 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_direct_w2_sk_fused_256cta(
         const int sub_per_row = inter >> 6;
         const int sb_b = (desc.dn_code == strata::inkling2::hip::CODE_S2_K)
             ? 70 : ((desc.dn_code == strata::inkling2::hip::CODE_S3_K) ? 102 : strata::inkling2::hip::sk_sb_bytes(desc.dn_code));
+        const bool w_a2 = ((reinterpret_cast<uintptr_t>(W) & 1u) == 0u);
 
-        auto eval_g16 = [&](int pair, int is_odd, int g16) -> float {
-            const int sg = g16 >> 2;
-            const int q16 = g16 & 3;
-            const int sub_global = is_odd * sub_per_row + sg;
-            const uint8_t* pr = W + static_cast<size_t>(pair) * sb_per_pair * sb_b;
-            const uint8_t* blk = pr + static_cast<size_t>(sub_global >> 2) * sb_b;
-            const int g = sub_global & 3;
-            const int j0 = (g << 6) + (q16 << 4);
-            const float eff = strata::inkling2::hip::decode_sk_sub_eff_i8(blk, desc.dn_code, g) * u[wave].d16[g16];
-            const uint4 a = *reinterpret_cast<const uint4*>(u[wave].q8 + (g16 << 4));
-            int idot = 0;
-            if (desc.dn_code == strata::inkling2::hip::CODE_S2_K) {
-                const uint32_t raw = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + (j0 >> 2));
-                idot = sdot4_i32(static_cast<int>(s_s2[raw & 0xFFu]), static_cast<int>(a.x), idot);
-                idot = sdot4_i32(static_cast<int>(s_s2[(raw >> 8) & 0xFFu]), static_cast<int>(a.y), idot);
-                idot = sdot4_i32(static_cast<int>(s_s2[(raw >> 16) & 0xFFu]), static_cast<int>(a.z), idot);
-                idot = sdot4_i32(static_cast<int>(s_s2[raw >> 24]), static_cast<int>(a.w), idot);
-            } else if (desc.dn_code == strata::inkling2::hip::CODE_S3_K) {
-                const uint32_t lo = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + (j0 >> 2));
-                const uint16_t hi = strata::inkling2::hip::ld_u16_unaligned(blk + 70 + (j0 >> 3));
-                idot = sdot4_i32(static_cast<int>(s_s3_lo[lo & 0xFFu] | s_s3_hi[hi & 0xFu]), static_cast<int>(a.x), idot);
-                idot = sdot4_i32(static_cast<int>(s_s3_lo[(lo >> 8) & 0xFFu] | s_s3_hi[(hi >> 4) & 0xFu]), static_cast<int>(a.y), idot);
-                idot = sdot4_i32(static_cast<int>(s_s3_lo[(lo >> 16) & 0xFFu] | s_s3_hi[(hi >> 8) & 0xFu]), static_cast<int>(a.z), idot);
-                idot = sdot4_i32(static_cast<int>(s_s3_lo[lo >> 24] | s_s3_hi[(hi >> 12) & 0xFu]), static_cast<int>(a.w), idot);
-            } else {
-                const int8_t* ap = u[wave].q8 + (g16 << 4);
-                for (int k = 0; k < 16; ++k) {
-                    idot += static_cast<int>(strata::inkling2::hip::decode_sk_w_i8(blk + 6, desc.dn_code, j0 + k)) *
-                            static_cast<int>(ap[k]);
+        auto run_dn_rows = [&](auto code_tag) {
+            constexpr int DC = decltype(code_tag)::value;
+            auto eval_g16 = [&](int pair, int is_odd, int g16) -> float {
+                const int sg = g16 >> 2;
+                const int q16 = g16 & 3;
+                const int sub_global = is_odd * sub_per_row + sg;
+                const uint8_t* pr = W + static_cast<size_t>(pair) * sb_per_pair * sb_b;
+                const uint8_t* blk = pr + static_cast<size_t>(sub_global >> 2) * sb_b;
+                const int g = sub_global & 3;
+                const int j0 = (g << 6) + (q16 << 4);
+                const uint4 a = *reinterpret_cast<const uint4*>(u[wave].q8 + (g16 << 4));
+                if constexpr (DC == strata::inkling2::hip::CODE_S2_K) {
+                    const float d_sb = static_cast<float>(__builtin_bit_cast(half_t, ld_u16_a2(blk))) * (0.5f / 255.0f);
+                    const float eff = d_sb * static_cast<float>(blk[2 + g]) * u[wave].d16[g16];
+                    const uint32_t raw = ld_u32_a2(blk + 6 + (j0 >> 2));
+                    int idot = sdot4_i32(static_cast<int>(s_s2[raw & 0xFFu]), static_cast<int>(a.x), 0);
+                    idot = sdot4_i32(static_cast<int>(s_s2[(raw >> 8) & 0xFFu]), static_cast<int>(a.y), idot);
+                    idot = sdot4_i32(static_cast<int>(s_s2[(raw >> 16) & 0xFFu]), static_cast<int>(a.z), idot);
+                    idot = sdot4_i32(static_cast<int>(s_s2[raw >> 24]), static_cast<int>(a.w), idot);
+                    return static_cast<float>(idot) * eff;
+                } else if constexpr (DC == strata::inkling2::hip::CODE_S3_K) {
+                    const float d_sb = static_cast<float>(__builtin_bit_cast(half_t, ld_u16_a2(blk))) * (0.5f / 255.0f);
+                    const float eff = d_sb * static_cast<float>(blk[2 + g]) * u[wave].d16[g16];
+                    const uint32_t lo = ld_u32_a2(blk + 6 + (j0 >> 2));
+                    const uint16_t hi = ld_u16_a2(blk + 70 + (j0 >> 3));
+                    int idot = sdot4_i32(static_cast<int>(s_s3_lo[lo & 0xFFu] | s_s3_hi[hi & 0xFu]), static_cast<int>(a.x), 0);
+                    idot = sdot4_i32(static_cast<int>(s_s3_lo[(lo >> 8) & 0xFFu] | s_s3_hi[(hi >> 4) & 0xFu]), static_cast<int>(a.y), idot);
+                    idot = sdot4_i32(static_cast<int>(s_s3_lo[(lo >> 16) & 0xFFu] | s_s3_hi[(hi >> 8) & 0xFu]), static_cast<int>(a.z), idot);
+                    idot = sdot4_i32(static_cast<int>(s_s3_lo[lo >> 24] | s_s3_hi[(hi >> 12) & 0xFu]), static_cast<int>(a.w), idot);
+                    return static_cast<float>(idot) * eff;
+                } else {
+                    const float eff = strata::inkling2::hip::decode_sk_sub_eff_i8(blk, desc.dn_code, g) * u[wave].d16[g16];
+                    const int8_t* ap = u[wave].q8 + (g16 << 4);
+                    int idot = 0;
+                    for (int k = 0; k < 16; ++k) {
+                        idot += static_cast<int>(strata::inkling2::hip::decode_sk_w_i8(blk + 6, desc.dn_code, j0 + k)) *
+                                static_cast<int>(ap[k]);
+                    }
+                    return static_cast<float>(idot) * eff;
                 }
-            }
-            return static_cast<float>(idot) * eff;
-        };
-
-        auto compute_row_8lane = [&](int row) -> float {
-            if (row >= D) return 0.0f;
-            const int pair = row >> 1;
-            const int is_odd = row & 1;
-            float acc = 0.0f;
+            };
+            auto compute_row_8lane = [&](int row) -> float {
+                if (row >= D) return 0.0f;
+                const int pair = row >> 1;
+                const int is_odd = row & 1;
+                float acc = 0.0f;
 #pragma unroll 3
-            for (int it = 0; it < 9; ++it) {
-                acc += eval_g16(pair, is_odd, sl + it * 8);
+                for (int it = 0; it < 9; ++it) {
+                    acc += eval_g16(pair, is_odd, sl + it * 8);
+                }
+                acc += __shfl_xor(acc, 4, 32);
+                acc += __shfl_xor(acc, 2, 32);
+                acc += __shfl_xor(acc, 1, 32);
+                return acc * tw;
+            };
+            const float v0 = compute_row_8lane(cta_r0 + sub4);
+            if (sl == 0) s_red[wave][sub4] = v0;
+            const float v1 = compute_row_8lane(cta_r0 + 4 + sub4);
+            if (sl == 0) s_red[wave][4 + sub4] = v1;
+
+            const int row8 = cta_r0 + 8;
+            if (row8 < D) {
+                const int pair = row8 >> 1;
+                const int is_odd = row8 & 1;
+                float acc8 = 0.0f;
+                for (int g16 = lane; g16 < 72; g16 += 32) {
+                    acc8 += eval_g16(pair, is_odd, g16);
+                }
+                acc8 = wave32_sum(acc8);
+                if (lane == 0) s_red[wave][8] = acc8 * tw;
             }
-            acc += __shfl_xor(acc, 4, 32);
-            acc += __shfl_xor(acc, 2, 32);
-            acc += __shfl_xor(acc, 1, 32);
-            return acc * tw;
         };
-
-        const float v0 = compute_row_8lane(cta_r0 + sub4);
-        if (sl == 0) s_red[wave][sub4] = v0;
-        const float v1 = compute_row_8lane(cta_r0 + 4 + sub4);
-        if (sl == 0) s_red[wave][4 + sub4] = v1;
-
-        const int row8 = cta_r0 + 8;
-        if (row8 < D) {
-            const int pair = row8 >> 1;
-            const int is_odd = row8 & 1;
-            float acc8 = 0.0f;
-            for (int g16 = lane; g16 < 72; g16 += 32) {
-                acc8 += eval_g16(pair, is_odd, g16);
-            }
-            acc8 = wave32_sum(acc8);
-            if (lane == 0) s_red[wave][8] = acc8 * tw;
+        if (w_a2 && desc.dn_code == strata::inkling2::hip::CODE_S2_K) {
+            run_dn_rows(std::integral_constant<int, strata::inkling2::hip::CODE_S2_K>{});
+        } else if (w_a2 && desc.dn_code == strata::inkling2::hip::CODE_S3_K) {
+            run_dn_rows(std::integral_constant<int, strata::inkling2::hip::CODE_S3_K>{});
+        } else {
+            run_dn_rows(std::integral_constant<int, -1>{});
         }
         }
     }
@@ -12317,7 +12540,7 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_direct_w2_sk_fused_256cta(
 }
 
 // K-Coalesced Multi-Row Active-Expert RDNA4 sdot4_i32 w13 for S2_K / S3_K / S_K / SF4 (1 <= m_e <= MAX_M):
-// Reads each active expert's weights ONCE into VGPRs and reuses across m_e <= MAX_M tokens from LDS!
+// Wave-uniform gate (waves 0..3) / up (waves 4..7) parity layout -> aligned 32b S2_K/S3_K loads with zero divergence.
 // Grid: ((inter + 15) / 16, max_small), Block: 256
 template <int MAX_M>
 __global__ void __launch_bounds__(256, (MAX_M <= 4) ? 2 : 1) k_r9700_moe_active_w13_kcoal_sk(
@@ -12347,55 +12570,44 @@ __global__ void __launch_bounds__(256, (MAX_M <= 4) ? 2 : 1) k_r9700_moe_active_
 
     __shared__ alignas(16) int8_t sX[MAX_M * 2304];
     __shared__ float sXs[MAX_M * 72];
+    __shared__ int sXsum16[MAX_M * 144];
     __shared__ float sXp[MAX_M];
-    __shared__ uint32_t s_lut256[256];
-    __shared__ uint32_t s_s3_hi[16];
-    __shared__ float s_act[MAX_M][16];
+    __shared__ float s_gate[MAX_M][16];
+    __shared__ float s_up[MAX_M][16];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int sub32 = tid >> 3;   // 0..31
     const int sl = tid & 7;       // 0..7
+    const bool is_up = (wave >= 4);
+    const int local_j = sub32 & 15;
+    const int row = (j_cta + local_j) * 2 + (is_up ? 1 : 0);
     const int nb32 = D >> 5;
     const int N = 2 * inter;
+    const uint8_t* gu_ptr = desc.body + static_cast<size_t>(inter) * 2u;
+    const bool use_fast_sk = ((desc.gu_code == strata::inkling2::hip::CODE_S3_K ||
+                               desc.gu_code == strata::inkling2::hip::CODE_S2_K) &&
+                              D == 2304 && ((reinterpret_cast<uintptr_t>(gu_ptr) & 3u) == 0u));
 
     for (int m = 0; m < m_e; ++m) {
         const int tok = bucket_tok[beg + m];
         const uint4* src = reinterpret_cast<const uint4*>(X_q8 + static_cast<size_t>(tok) * D);
         uint4* dst = reinterpret_cast<uint4*>(sX + m * D);
-        for (int i = tid; i < (D >> 4); i += 256) dst[i] = src[i];
+        for (int i = tid; i < (D >> 4); i += 256) {
+            const uint4 v = src[i];
+            if (use_fast_sk) {
+                dst[i] = perm_u4_08412(v);
+                sXsum16[m * 144 + i] = sum_i8x16(v);
+            } else {
+                dst[i] = v;
+            }
+        }
         if (tid < nb32) sXs[m * nb32 + tid] = X_sc[static_cast<size_t>(tok) * nb32 + tid];
         if (tid == 0) sXp[m] = X_pin[tok];
     }
-    if (desc.gu_code == strata::inkling2::hip::CODE_S2_K) {
-        uint32_t w = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int8_t v = static_cast<int8_t>(static_cast<int>(((tid >> (2 * k)) & 3u) << 1) - 3);
-            w |= static_cast<uint32_t>(static_cast<uint8_t>(v)) << (8 * k);
-        }
-        s_lut256[tid] = w;
-    } else if (desc.gu_code == strata::inkling2::hip::CODE_S3_K) {
-        uint32_t w = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const uint32_t lo = (static_cast<uint32_t>(tid) >> (2 * k)) & 3u;
-            w |= ((lo << 1) | 1u) << (8 * k);
-        }
-        s_lut256[tid] = w;
-        if (tid < 16) {
-            uint32_t h = 0;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                if (((tid >> k) & 1u) == 0u) h |= (0xF8u << (8 * k));
-            }
-            s_s3_hi[tid] = h;
-        }
-    }
     __syncthreads();
 
-    const int row = j_cta * 2 + sub32;
     float acc[MAX_M];
 #pragma unroll
     for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
@@ -12453,123 +12665,133 @@ __global__ void __launch_bounds__(256, (MAX_M <= 4) ? 2 : 1) k_r9700_moe_active_
             s += __shfl_xor(s, 2, 32);
             s += __shfl_xor(s, 1, 32);
             s = fmaf(wpin, sXp[m], s * outer05);
-            const float up_v = __shfl_down(s, 8, 32);
-            if (sl == 0 && (sub32 & 1) == 0 && m < m_e) {
-                const int j = j_cta + (sub32 >> 1);
-                float v = situ_f32(s, up_v, beta, lb);
-                if (j < inter &&
-                    desc.dn_code != strata::inkling2::hip::CODE_SF4 &&
-                    desc.dn_code != strata::inkling2::hip::CODE_MX8 &&
-                    desc.dn_code != strata::inkling2::hip::CODE_GGUF_RAW) {
-                    v /= static_cast<float>(reinterpret_cast<const half_t*>(desc.body)[j]);
-                }
-                s_act[m][sub32 >> 1] = v;
+            if (sl == 0 && m < m_e && row < N) {
+                if (is_up) s_up[m][local_j] = s;
+                else       s_gate[m][local_j] = s;
             }
         }
     } else {
-        const uint8_t* gu_ptr = desc.body + static_cast<size_t>(inter) * 2u;
         const int nsb = D >> 8;
-        const int sb_b = (desc.gu_code == strata::inkling2::hip::CODE_S2_K)
-            ? 70 : ((desc.gu_code == strata::inkling2::hip::CODE_S3_K) ? 102 : strata::inkling2::hip::sk_sb_bytes(desc.gu_code));
-        float wpin_lane = 0.0f;
-        if (row < N) {
+        const bool pin_valid = (pin_col >= 0 && pin_col < D);
+        const int p_sb = pin_col >> 8;
+        const int p_off = pin_col & 255;
+        const int p_sl = p_off >> 5;
+        const int p_k = p_off & 31;
+        const int sub = sl >> 1;
+
+        if (use_fast_sk && desc.gu_code == strata::inkling2::hip::CODE_S3_K && row < N) {
+            const uint8_t* wr = gu_ptr + static_cast<size_t>(row) * 918u;
+            auto step_s3 = [&](auto even_s_tag, int s) {
+                constexpr bool EVEN_S = decltype(even_s_tag)::value;
+                const uint8_t* blk = wr + static_cast<size_t>(s) * 102u;
+                const int g32 = s * 8 + sl;
+                float w_eff;
+                uint32_t l0, l1, hi;
+                if (!is_up) load_sk_s3_sb<EVEN_S>(blk, sl, sub, w_eff, l0, l1, hi);
+                else        load_sk_s3_sb<!EVEN_S>(blk, sl, sub, w_eff, l0, l1, hi);
+                int w0, w1, w2, w3, w4, w5, w6, w7;
+                unpack_s3_16_08412(l0, hi & 0xFFFFu, w0, w1, w2, w3);
+                unpack_s3_16_08412(l1, hi >> 16,     w4, w5, w6, w7);
+                const float pin_term = (pin_valid && s == p_sb && sl == p_sl) ? (extract_sk_pin_s3(l0, l1, hi, p_k) * w_eff) : 0.0f;
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < m_e) {
+                        if (pin_term != 0.0f) acc[m] = fmaf(pin_term, sXp[m], acc[m]);
+                        const uint4 x0 = *reinterpret_cast<const uint4*>(sX + m * D + (g32 << 5));
+                        const uint4 x1 = *reinterpret_cast<const uint4*>(sX + m * D + (g32 << 5) + 16);
+                        const int xsum32 = sXsum16[m * 144 + g32 * 2] + sXsum16[m * 144 + g32 * 2 + 1];
+                        int d = sdot4_i32(w0, static_cast<int>(x0.x), 0);
+                        d = sdot4_i32(w1, static_cast<int>(x0.y), d);
+                        d = sdot4_i32(w2, static_cast<int>(x0.z), d);
+                        d = sdot4_i32(w3, static_cast<int>(x0.w), d);
+                        d = sdot4_i32(w4, static_cast<int>(x1.x), d);
+                        d = sdot4_i32(w5, static_cast<int>(x1.y), d);
+                        d = sdot4_i32(w6, static_cast<int>(x1.z), d);
+                        d = sdot4_i32(w7, static_cast<int>(x1.w), d);
+                        const int idot = 2 * d - 7 * xsum32;
+                        acc[m] = fmaf(static_cast<float>(idot), w_eff * sXs[m * nb32 + g32], acc[m]);
+                    }
+                }
+            };
+#pragma unroll
+            for (int s = 0; s < 8; s += 2) {
+                step_s3(std::true_type{}, s);
+                step_s3(std::false_type{}, s + 1);
+            }
+            step_s3(std::true_type{}, 8);
+        } else if (use_fast_sk && desc.gu_code == strata::inkling2::hip::CODE_S2_K && row < N) {
+            const uint8_t* wr = gu_ptr + static_cast<size_t>(row) * 630u;
+            auto step_s2 = [&](auto even_s_tag, int s) {
+                constexpr bool EVEN_S = decltype(even_s_tag)::value;
+                const uint8_t* blk = wr + static_cast<size_t>(s) * 70u;
+                const int g32 = s * 8 + sl;
+                float w_eff;
+                uint32_t r0, r1;
+                if (!is_up) load_sk_s2_sb<EVEN_S>(blk, sl, sub, w_eff, r0, r1);
+                else        load_sk_s2_sb<!EVEN_S>(blk, sl, sub, w_eff, r0, r1);
+                int w0, w1, w2, w3, w4, w5, w6, w7;
+                unpack_s2_16_08412(r0, w0, w1, w2, w3);
+                unpack_s2_16_08412(r1, w4, w5, w6, w7);
+                const float pin_term = (pin_valid && s == p_sb && sl == p_sl) ? (extract_sk_pin_s2(r0, r1, p_k) * w_eff) : 0.0f;
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < m_e) {
+                        if (pin_term != 0.0f) acc[m] = fmaf(pin_term, sXp[m], acc[m]);
+                        const uint4 x0 = *reinterpret_cast<const uint4*>(sX + m * D + (g32 << 5));
+                        const uint4 x1 = *reinterpret_cast<const uint4*>(sX + m * D + (g32 << 5) + 16);
+                        const int xsum32 = sXsum16[m * 144 + g32 * 2] + sXsum16[m * 144 + g32 * 2 + 1];
+                        int d = sdot4_i32(w0, static_cast<int>(x0.x), 0);
+                        d = sdot4_i32(w1, static_cast<int>(x0.y), d);
+                        d = sdot4_i32(w2, static_cast<int>(x0.z), d);
+                        d = sdot4_i32(w3, static_cast<int>(x0.w), d);
+                        d = sdot4_i32(w4, static_cast<int>(x1.x), d);
+                        d = sdot4_i32(w5, static_cast<int>(x1.y), d);
+                        d = sdot4_i32(w6, static_cast<int>(x1.z), d);
+                        d = sdot4_i32(w7, static_cast<int>(x1.w), d);
+                        const int idot = 2 * d - 3 * xsum32;
+                        acc[m] = fmaf(static_cast<float>(idot), w_eff * sXs[m * nb32 + g32], acc[m]);
+                    }
+                }
+            };
+#pragma unroll
+            for (int s = 0; s < 8; s += 2) {
+                step_s2(std::true_type{}, s);
+                step_s2(std::false_type{}, s + 1);
+            }
+            step_s2(std::true_type{}, 8);
+        } else if (row < N) {
+            const int sb_b = (desc.gu_code == strata::inkling2::hip::CODE_S2_K)
+                ? 70 : ((desc.gu_code == strata::inkling2::hip::CODE_S3_K) ? 102 : strata::inkling2::hip::sk_sb_bytes(desc.gu_code));
             const uint8_t* wr = gu_ptr + static_cast<size_t>(row) * nsb * sb_b;
-            if (sl == 0 && pin_col >= 0 && pin_col < D) {
-                const int p_sb = pin_col >> 8;
-                const int p_off = pin_col & 255;
+            float wpin_lane = 0.0f;
+            if (sl == 0 && pin_valid) {
                 wpin_lane = strata::inkling2::hip::decode_sk_w_f32(wr + static_cast<size_t>(p_sb) * sb_b, desc.gu_code, p_off);
+                for (int m = 0; m < m_e; ++m) acc[m] = fmaf(wpin_lane, sXp[m], acc[m]);
             }
             for (int s = 0; s < nsb; ++s) {
                 const uint8_t* blk = wr + static_cast<size_t>(s) * sb_b;
                 const int g32 = s * 8 + sl;
-                const float w_eff = strata::inkling2::hip::decode_sk_sub_eff_i8(blk, desc.gu_code, sl >> 1);
-                if (desc.gu_code == strata::inkling2::hip::CODE_S2_K) {
-                    const uint32_t r0 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + sl * 8);
-                    const uint32_t r1 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + sl * 8 + 4);
-                    const int w0 = static_cast<int>(s_lut256[r0 & 0xFFu]);
-                    const int w1 = static_cast<int>(s_lut256[(r0 >> 8) & 0xFFu]);
-                    const int w2 = static_cast<int>(s_lut256[(r0 >> 16) & 0xFFu]);
-                    const int w3 = static_cast<int>(s_lut256[r0 >> 24]);
-                    const int w4 = static_cast<int>(s_lut256[r1 & 0xFFu]);
-                    const int w5 = static_cast<int>(s_lut256[(r1 >> 8) & 0xFFu]);
-                    const int w6 = static_cast<int>(s_lut256[(r1 >> 16) & 0xFFu]);
-                    const int w7 = static_cast<int>(s_lut256[r1 >> 24]);
-#pragma unroll
-                    for (int m = 0; m < MAX_M; ++m) {
-                        if (m < m_e) {
-                            const uint4 x0 = *reinterpret_cast<const uint4*>(sX + m * D + (g32 << 5));
-                            const uint4 x1 = *reinterpret_cast<const uint4*>(sX + m * D + (g32 << 5) + 16);
-                            int idot = sdot4_i32(w0, static_cast<int>(x0.x), 0);
-                            idot = sdot4_i32(w1, static_cast<int>(x0.y), idot);
-                            idot = sdot4_i32(w2, static_cast<int>(x0.z), idot);
-                            idot = sdot4_i32(w3, static_cast<int>(x0.w), idot);
-                            idot = sdot4_i32(w4, static_cast<int>(x1.x), idot);
-                            idot = sdot4_i32(w5, static_cast<int>(x1.y), idot);
-                            idot = sdot4_i32(w6, static_cast<int>(x1.z), idot);
-                            idot = sdot4_i32(w7, static_cast<int>(x1.w), idot);
-                            acc[m] = fmaf(static_cast<float>(idot), w_eff * sXs[m * nb32 + g32], acc[m]);
-                        }
+                const float w_eff = strata::inkling2::hip::decode_sk_sub_eff_i8(blk, desc.gu_code, sub);
+                const int j0 = sl << 5;
+                for (int m = 0; m < m_e; ++m) {
+                    int idot = 0;
+                    for (int k = 0; k < 32; ++k) {
+                        idot += static_cast<int>(strata::inkling2::hip::decode_sk_w_i8(blk + 6, desc.gu_code, j0 + k)) *
+                                static_cast<int>(sX[m * D + (g32 << 5) + k]);
                     }
-                } else if (desc.gu_code == strata::inkling2::hip::CODE_S3_K) {
-                    const uint32_t l0 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + sl * 8);
-                    const uint32_t l1 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + sl * 8 + 4);
-                    const uint32_t hi = strata::inkling2::hip::ld_u32_unaligned(blk + 70 + sl * 4);
-                    const int w0 = static_cast<int>(s_lut256[l0 & 0xFFu] | s_s3_hi[hi & 0xFu]);
-                    const int w1 = static_cast<int>(s_lut256[(l0 >> 8) & 0xFFu] | s_s3_hi[(hi >> 4) & 0xFu]);
-                    const int w2 = static_cast<int>(s_lut256[(l0 >> 16) & 0xFFu] | s_s3_hi[(hi >> 8) & 0xFu]);
-                    const int w3 = static_cast<int>(s_lut256[l0 >> 24] | s_s3_hi[(hi >> 12) & 0xFu]);
-                    const int w4 = static_cast<int>(s_lut256[l1 & 0xFFu] | s_s3_hi[(hi >> 16) & 0xFu]);
-                    const int w5 = static_cast<int>(s_lut256[(l1 >> 8) & 0xFFu] | s_s3_hi[(hi >> 20) & 0xFu]);
-                    const int w6 = static_cast<int>(s_lut256[(l1 >> 16) & 0xFFu] | s_s3_hi[(hi >> 24) & 0xFu]);
-                    const int w7 = static_cast<int>(s_lut256[l1 >> 24] | s_s3_hi[hi >> 28]);
-#pragma unroll
-                    for (int m = 0; m < MAX_M; ++m) {
-                        if (m < m_e) {
-                            const uint4 x0 = *reinterpret_cast<const uint4*>(sX + m * D + (g32 << 5));
-                            const uint4 x1 = *reinterpret_cast<const uint4*>(sX + m * D + (g32 << 5) + 16);
-                            int idot = sdot4_i32(w0, static_cast<int>(x0.x), 0);
-                            idot = sdot4_i32(w1, static_cast<int>(x0.y), idot);
-                            idot = sdot4_i32(w2, static_cast<int>(x0.z), idot);
-                            idot = sdot4_i32(w3, static_cast<int>(x0.w), idot);
-                            idot = sdot4_i32(w4, static_cast<int>(x1.x), idot);
-                            idot = sdot4_i32(w5, static_cast<int>(x1.y), idot);
-                            idot = sdot4_i32(w6, static_cast<int>(x1.z), idot);
-                            idot = sdot4_i32(w7, static_cast<int>(x1.w), idot);
-                            acc[m] = fmaf(static_cast<float>(idot), w_eff * sXs[m * nb32 + g32], acc[m]);
-                        }
-                    }
-                } else {
-                    const int j0 = sl << 5;
-                    for (int m = 0; m < m_e; ++m) {
-                        int idot = 0;
-                        for (int k = 0; k < 32; ++k) {
-                            idot += static_cast<int>(strata::inkling2::hip::decode_sk_w_i8(blk + 6, desc.gu_code, j0 + k)) *
-                                    static_cast<int>(sX[m * D + (g32 << 5) + k]);
-                        }
-                        acc[m] = fmaf(static_cast<float>(idot), w_eff * sXs[m * nb32 + g32], acc[m]);
-                    }
+                    acc[m] = fmaf(static_cast<float>(idot), w_eff * sXs[m * nb32 + g32], acc[m]);
                 }
             }
         }
-        const float wpin = (pin_col >= 0 && pin_col < D) ? __shfl(wpin_lane, (sub32 & 3) << 3, 32) : 0.0f;
 #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             float s = acc[m];
             s += __shfl_xor(s, 4, 32);
             s += __shfl_xor(s, 2, 32);
             s += __shfl_xor(s, 1, 32);
-            s = fmaf(wpin, sXp[m], s);
-            const float up_v = __shfl_down(s, 8, 32);
-            if (sl == 0 && (sub32 & 1) == 0 && m < m_e) {
-                const int j = j_cta + (sub32 >> 1);
-                float v = situ_f32(s, up_v, beta, lb);
-                if (j < inter &&
-                    desc.dn_code != strata::inkling2::hip::CODE_SF4 &&
-                    desc.dn_code != strata::inkling2::hip::CODE_MX8 &&
-                    desc.dn_code != strata::inkling2::hip::CODE_GGUF_RAW) {
-                    v /= static_cast<float>(reinterpret_cast<const half_t*>(desc.body)[j]);
-                }
-                s_act[m][sub32 >> 1] = v;
+            if (sl == 0 && m < m_e && row < N) {
+                if (is_up) s_up[m][local_j] = s;
+                else       s_gate[m][local_j] = s;
             }
         }
     }
@@ -12577,7 +12799,15 @@ __global__ void __launch_bounds__(256, (MAX_M <= 4) ? 2 : 1) k_r9700_moe_active_
 
     if (wave < m_e && lane < 16) {
         const int j = j_cta + lane;
-        const float v = (j < inter) ? s_act[wave][lane] : 0.0f;
+        float v = 0.0f;
+        if (j < inter) {
+            v = situ_f32(s_gate[wave][lane], s_up[wave][lane], beta, lb);
+            if (desc.dn_code != strata::inkling2::hip::CODE_SF4 &&
+                desc.dn_code != strata::inkling2::hip::CODE_MX8 &&
+                desc.dn_code != strata::inkling2::hip::CODE_GGUF_RAW) {
+                v /= static_cast<float>(reinterpret_cast<const half_t*>(desc.body)[j]);
+            }
+        }
         const size_t row_out = static_cast<size_t>(beg + wave);
         float am = fabsf(v);
         am = fmaxf(am, __shfl_xor(am, 1, 32));
@@ -12602,6 +12832,7 @@ __global__ void __launch_bounds__(256, (MAX_M <= 4) ? 2 : 1) k_r9700_moe_active_
 }
 
 // Row-Pair K-Coalesced Multi-Row Active-Expert RDNA4 sdot4_i32 w2 for S2_K / S3_K / S_K / SF4 (1 <= m_e <= MAX_M):
+// Wave-uniform even/odd pair parity layout for S_K -> aligned 32b superblock loads with zero divergence.
 // Grid: ((D + 63) / 64, max_small), Block: 256 (64 D-rows/CTA)
 template <int MAX_M>
 __global__ void __launch_bounds__(256, 2) k_r9700_moe_active_w2_kcoal_sk(
@@ -12628,59 +12859,45 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_active_w2_kcoal_sk(
 
     __shared__ alignas(16) int8_t sA[MAX_M * 1152];
     __shared__ float sAd[MAX_M * 72];
-    __shared__ uint32_t s_lut256[256];
-    __shared__ uint32_t s_s3_hi[16];
+    __shared__ int sAsum16[MAX_M * 72];
 
     const int tid = threadIdx.x;
+    const int wave = tid >> 5;
     const int sub32 = tid >> 3;   // 0..31 (32 row-pairs = 64 D-rows/CTA)
     const int sl = tid & 7;       // 0..7
     const int nb16 = inter >> 4;
     const int nb32 = inter >> 5;
+    const bool use_fast_sk = ((desc.dn_code == strata::inkling2::hip::CODE_S2_K ||
+                               desc.dn_code == strata::inkling2::hip::CODE_S3_K) &&
+                              inter == 1152 && (D & 1) == 0 &&
+                              ((reinterpret_cast<uintptr_t>(desc.body + desc.dn_offset) & 3u) == 0u));
 
     for (int m = 0; m < m_e; ++m) {
         const size_t row_i = static_cast<size_t>(beg + m);
         const uint4* src = reinterpret_cast<const uint4*>(act_q8 + row_i * inter);
         uint4* dst = reinterpret_cast<uint4*>(sA + m * inter);
-        for (int i = tid; i < nb16; i += 256) dst[i] = src[i];
+        for (int i = tid; i < nb16; i += 256) {
+            const uint4 v = src[i];
+            if (use_fast_sk) {
+                dst[i] = perm_u4_08412(v);
+                sAsum16[m * nb16 + i] = sum_i8x16(v);
+            } else {
+                dst[i] = v;
+            }
+        }
         if (tid < nb16) sAd[m * nb16 + tid] = act_d16[row_i * nb16 + tid];
     }
-    if (desc.dn_code == strata::inkling2::hip::CODE_S2_K) {
-        uint32_t w = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int8_t v = static_cast<int8_t>(static_cast<int>(((tid >> (2 * k)) & 3u) << 1) - 3);
-            w |= static_cast<uint32_t>(static_cast<uint8_t>(v)) << (8 * k);
-        }
-        s_lut256[tid] = w;
-    } else if (desc.dn_code == strata::inkling2::hip::CODE_S3_K) {
-        uint32_t w = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const uint32_t lo = (static_cast<uint32_t>(tid) >> (2 * k)) & 3u;
-            w |= ((lo << 1) | 1u) << (8 * k);
-        }
-        s_lut256[tid] = w;
-        if (tid < 16) {
-            uint32_t h = 0;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                if (((tid >> k) & 1u) == 0u) h |= (0xF8u << (8 * k));
-            }
-            s_s3_hi[tid] = h;
-        }
-    }
     __syncthreads();
-
-    const int row0 = r_cta + sub32 * 2;
-    const int row1 = row0 + 1;
-    if (row0 >= D) return;
-    const bool has_r1 = (row1 < D);
 
     float acc0[MAX_M], acc1[MAX_M];
 #pragma unroll
     for (int m = 0; m < MAX_M; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
 
     if (desc.dn_code == strata::inkling2::hip::CODE_SF4) {
+        const int row0 = r_cta + sub32 * 2;
+        const int row1 = row0 + 1;
+        if (row0 >= D) return;
+        const bool has_r1 = (row1 < D);
         const float* hdr = reinterpret_cast<const float*>(desc.body);
         const float outer05 = (hdr[2] / hdr[3]) * 0.5f;
         const uint8_t* packed = desc.body + desc.dn_offset;
@@ -12731,35 +12948,35 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_active_w2_kcoal_sk(
             }
         }
     } else {
+        const bool is_odd_pair_wave = (wave >= 4);
+        const int local16 = sub32 & 15;
+        const int pair = (r_cta >> 1) + local16 * 2 + (is_odd_pair_wave ? 1 : 0);
+        const int row0 = pair * 2;
+        const int row1 = row0 + 1;
+        if (row0 >= D) return;
+        const bool has_r1 = (row1 < D);
         const uint8_t* W = desc.body + desc.dn_offset;
         const int sb_per_pair = (2 * inter) >> 8;
         const int sub_per_row = inter >> 6;
         const int sb_b = (desc.dn_code == strata::inkling2::hip::CODE_S2_K)
             ? 70 : ((desc.dn_code == strata::inkling2::hip::CODE_S3_K) ? 102 : strata::inkling2::hip::sk_sb_bytes(desc.dn_code));
-        const int pair = row0 >> 1;
         const uint8_t* pr = W + static_cast<size_t>(pair) * sb_per_pair * sb_b;
-        const int tot_blks = (inter == 1152 && has_r1) ? 72 : (has_r1 ? (2 * nb32) : nb32);
-        for (int idx = sl; idx < tot_blks; idx += 8) {
-            const bool is_odd = (idx >= nb32);
-            const int blk32 = is_odd ? (idx - nb32) : idx;
-            const int sg = blk32 >> 1;
-            const int half_sub = blk32 & 1;
-            const int sub_global = (is_odd ? sub_per_row : 0) + sg;
-            const uint8_t* blk = pr + static_cast<size_t>(sub_global >> 2) * sb_b;
-            const int g = sub_global & 3;
-            const int j0 = (g << 6) + (half_sub << 5);
-            const float w_eff = strata::inkling2::hip::decode_sk_sub_eff_i8(blk, desc.dn_code, g);
-            if (desc.dn_code == strata::inkling2::hip::CODE_S2_K) {
-                const uint32_t r0 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + (j0 >> 2));
-                const uint32_t r1 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + (j0 >> 2) + 4);
-                const int w0 = static_cast<int>(s_lut256[r0 & 0xFFu]);
-                const int w1 = static_cast<int>(s_lut256[(r0 >> 8) & 0xFFu]);
-                const int w2 = static_cast<int>(s_lut256[(r0 >> 16) & 0xFFu]);
-                const int w3 = static_cast<int>(s_lut256[r0 >> 24]);
-                const int w4 = static_cast<int>(s_lut256[r1 & 0xFFu]);
-                const int w5 = static_cast<int>(s_lut256[(r1 >> 8) & 0xFFu]);
-                const int w6 = static_cast<int>(s_lut256[(r1 >> 16) & 0xFFu]);
-                const int w7 = static_cast<int>(s_lut256[r1 >> 24]);
+
+        if (use_fast_sk && desc.dn_code == strata::inkling2::hip::CODE_S2_K && has_r1) {
+            auto step_s2 = [&](auto even_s_tag, auto row_sel_tag, int s) {
+                constexpr bool EVEN_S = decltype(even_s_tag)::value;
+                constexpr int ROW_SEL = decltype(row_sel_tag)::value;
+                const uint8_t* blk = pr + static_cast<size_t>(s) * 70u;
+                const int g32 = s * 8 + sl;
+                const bool is_odd = (ROW_SEL == 1) || (ROW_SEL == 2 && sl >= 4);
+                const int blk32 = is_odd ? (g32 - 36) : g32;
+                float w_eff;
+                uint32_t r0, r1;
+                if (!is_odd_pair_wave) load_sk_s2_sb<EVEN_S>(blk, sl, sl >> 1, w_eff, r0, r1);
+                else                   load_sk_s2_sb<!EVEN_S>(blk, sl, sl >> 1, w_eff, r0, r1);
+                int w0, w1, w2, w3, w4, w5, w6, w7;
+                unpack_s2_16_08412(r0, w0, w1, w2, w3);
+                unpack_s2_16_08412(r1, w4, w5, w6, w7);
 #pragma unroll
                 for (int m = 0; m < MAX_M; ++m) {
                     if (m < m_e) {
@@ -12773,24 +12990,43 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_active_w2_kcoal_sk(
                         p1 = sdot4_i32(w5, static_cast<int>(a1.y), p1);
                         p1 = sdot4_i32(w6, static_cast<int>(a1.z), p1);
                         p1 = sdot4_i32(w7, static_cast<int>(a1.w), p1);
+                        p0 = 2 * p0 - 3 * sAsum16[m * nb16 + blk32 * 2 + 0];
+                        p1 = 2 * p1 - 3 * sAsum16[m * nb16 + blk32 * 2 + 1];
                         const float term = w_eff * fmaf(static_cast<float>(p0), sAd[m * nb16 + blk32 * 2 + 0],
                                                         static_cast<float>(p1) * sAd[m * nb16 + blk32 * 2 + 1]);
-                        if (is_odd) acc1[m] += term;
-                        else        acc0[m] += term;
+                        if constexpr (ROW_SEL == 0) acc0[m] += term;
+                        else if constexpr (ROW_SEL == 1) acc1[m] += term;
+                        else {
+                            if (sl >= 4) acc1[m] += term;
+                            else         acc0[m] += term;
+                        }
                     }
                 }
-            } else if (desc.dn_code == strata::inkling2::hip::CODE_S3_K) {
-                const uint32_t l0 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + (j0 >> 2));
-                const uint32_t l1 = strata::inkling2::hip::ld_u32_unaligned(blk + 6 + (j0 >> 2) + 4);
-                const uint32_t hi = strata::inkling2::hip::ld_u32_unaligned(blk + 70 + (j0 >> 3));
-                const int w0 = static_cast<int>(s_lut256[l0 & 0xFFu] | s_s3_hi[hi & 0xFu]);
-                const int w1 = static_cast<int>(s_lut256[(l0 >> 8) & 0xFFu] | s_s3_hi[(hi >> 4) & 0xFu]);
-                const int w2 = static_cast<int>(s_lut256[(l0 >> 16) & 0xFFu] | s_s3_hi[(hi >> 8) & 0xFu]);
-                const int w3 = static_cast<int>(s_lut256[l0 >> 24] | s_s3_hi[(hi >> 12) & 0xFu]);
-                const int w4 = static_cast<int>(s_lut256[l1 & 0xFFu] | s_s3_hi[(hi >> 16) & 0xFu]);
-                const int w5 = static_cast<int>(s_lut256[(l1 >> 8) & 0xFFu] | s_s3_hi[(hi >> 20) & 0xFu]);
-                const int w6 = static_cast<int>(s_lut256[(l1 >> 16) & 0xFFu] | s_s3_hi[(hi >> 24) & 0xFu]);
-                const int w7 = static_cast<int>(s_lut256[l1 >> 24] | s_s3_hi[hi >> 28]);
+            };
+            step_s2(std::true_type{},  std::integral_constant<int, 0>{}, 0);
+            step_s2(std::false_type{}, std::integral_constant<int, 0>{}, 1);
+            step_s2(std::true_type{},  std::integral_constant<int, 0>{}, 2);
+            step_s2(std::false_type{}, std::integral_constant<int, 0>{}, 3);
+            step_s2(std::true_type{},  std::integral_constant<int, 2>{}, 4);
+            step_s2(std::false_type{}, std::integral_constant<int, 1>{}, 5);
+            step_s2(std::true_type{},  std::integral_constant<int, 1>{}, 6);
+            step_s2(std::false_type{}, std::integral_constant<int, 1>{}, 7);
+            step_s2(std::true_type{},  std::integral_constant<int, 1>{}, 8);
+        } else if (use_fast_sk && desc.dn_code == strata::inkling2::hip::CODE_S3_K && has_r1) {
+            auto step_s3 = [&](auto even_s_tag, auto row_sel_tag, int s) {
+                constexpr bool EVEN_S = decltype(even_s_tag)::value;
+                constexpr int ROW_SEL = decltype(row_sel_tag)::value;
+                const uint8_t* blk = pr + static_cast<size_t>(s) * 102u;
+                const int g32 = s * 8 + sl;
+                const bool is_odd = (ROW_SEL == 1) || (ROW_SEL == 2 && sl >= 4);
+                const int blk32 = is_odd ? (g32 - 36) : g32;
+                float w_eff;
+                uint32_t l0, l1, hi;
+                if (!is_odd_pair_wave) load_sk_s3_sb<EVEN_S>(blk, sl, sl >> 1, w_eff, l0, l1, hi);
+                else                   load_sk_s3_sb<!EVEN_S>(blk, sl, sl >> 1, w_eff, l0, l1, hi);
+                int w0, w1, w2, w3, w4, w5, w6, w7;
+                unpack_s3_16_08412(l0, hi & 0xFFFFu, w0, w1, w2, w3);
+                unpack_s3_16_08412(l1, hi >> 16,     w4, w5, w6, w7);
 #pragma unroll
                 for (int m = 0; m < MAX_M; ++m) {
                     if (m < m_e) {
@@ -12804,13 +13040,40 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_active_w2_kcoal_sk(
                         p1 = sdot4_i32(w5, static_cast<int>(a1.y), p1);
                         p1 = sdot4_i32(w6, static_cast<int>(a1.z), p1);
                         p1 = sdot4_i32(w7, static_cast<int>(a1.w), p1);
+                        p0 = 2 * p0 - 7 * sAsum16[m * nb16 + blk32 * 2 + 0];
+                        p1 = 2 * p1 - 7 * sAsum16[m * nb16 + blk32 * 2 + 1];
                         const float term = w_eff * fmaf(static_cast<float>(p0), sAd[m * nb16 + blk32 * 2 + 0],
                                                         static_cast<float>(p1) * sAd[m * nb16 + blk32 * 2 + 1]);
-                        if (is_odd) acc1[m] += term;
-                        else        acc0[m] += term;
+                        if constexpr (ROW_SEL == 0) acc0[m] += term;
+                        else if constexpr (ROW_SEL == 1) acc1[m] += term;
+                        else {
+                            if (sl >= 4) acc1[m] += term;
+                            else         acc0[m] += term;
+                        }
                     }
                 }
-            } else {
+            };
+            step_s3(std::true_type{},  std::integral_constant<int, 0>{}, 0);
+            step_s3(std::false_type{}, std::integral_constant<int, 0>{}, 1);
+            step_s3(std::true_type{},  std::integral_constant<int, 0>{}, 2);
+            step_s3(std::false_type{}, std::integral_constant<int, 0>{}, 3);
+            step_s3(std::true_type{},  std::integral_constant<int, 2>{}, 4);
+            step_s3(std::false_type{}, std::integral_constant<int, 1>{}, 5);
+            step_s3(std::true_type{},  std::integral_constant<int, 1>{}, 6);
+            step_s3(std::false_type{}, std::integral_constant<int, 1>{}, 7);
+            step_s3(std::true_type{},  std::integral_constant<int, 1>{}, 8);
+        } else {
+            const int tot_blks = (inter == 1152 && has_r1) ? 72 : (has_r1 ? (2 * nb32) : nb32);
+            for (int idx = sl; idx < tot_blks; idx += 8) {
+                const bool is_odd = (idx >= nb32);
+                const int blk32 = is_odd ? (idx - nb32) : idx;
+                const int sg = blk32 >> 1;
+                const int half_sub = blk32 & 1;
+                const int sub_global = (is_odd ? sub_per_row : 0) + sg;
+                const uint8_t* blk = pr + static_cast<size_t>(sub_global >> 2) * sb_b;
+                const int g = sub_global & 3;
+                const int j0 = (g << 6) + (half_sub << 5);
+                const float w_eff = strata::inkling2::hip::decode_sk_sub_eff_i8(blk, desc.dn_code, g);
                 for (int m = 0; m < m_e; ++m) {
                     int p0 = 0, p1 = 0;
                     const int8_t* ap = sA + m * inter + (blk32 << 5);

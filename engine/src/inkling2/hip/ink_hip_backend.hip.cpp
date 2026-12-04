@@ -9793,13 +9793,17 @@ private:
                 (r9700_v2() && r9700_->cfg.sk_q8_moe && !exact_rows_ && !ep2_active_ && layer_all_gpu_[ip] &&
                  !layer_is_sf4_mx8 && layer_sk_sf4_[ip] != 0 &&
                  D == 2304 && c_.inter == 1152 && c_.n_experts == 128 && c_.top_k == 8);
+            const bool layer_is_sk_kcoal =
+                (layer_is_sk_fast && r9700_->cfg.kcoal_moe && B >= 2 && B <= 8 &&
+                 r9700_->d_moe_small_eids.dev_ptr != nullptr && r9700_->d_moe_tiles.dev_ptr != nullptr);
             const bool use_r9700_fast_rq =
                 (r9700_v2() && (r9700_->cfg.kcoal_moe || layer_is_sk_fast) && !exact_rows_ && !ep2_active_ &&
                  layer_all_gpu_[ip] && B <= 256 && D == 2304 && c_.n_experts == 128 && c_.top_k == 8 &&
                  c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                  (r9700_->q8_router_ready || trunk_bf16_.count(p + ".mlp.gate.weight") > 0) &&
                  (layer_is_sf4_mx8 || layer_is_sk_fast));
-            const bool r9700_direct_b = (use_r9700_fast_rq && layer_is_sf4_mx8) ? (B == 1) : (B <= 4);
+            const bool r9700_direct_b = (use_r9700_fast_rq && (layer_is_sf4_mx8 || layer_is_sk_kcoal)) ? (B == 1) : (B <= 4);
+            const bool skip_mlp_f16 = (layer_gu_class_[ip] == 1 || (layer_is_sk_fast && r9700_->q8_router_ready && (r9700_direct_b || layer_is_sk_kcoal)));
             bool fused_router_f16 = false;
             bool r9700_mlpin_q8_done = false;
             if (use_r9700_fast_rq) {
@@ -9812,7 +9816,7 @@ private:
                     const int nb = static_cast<int>(blk_ptrs.size());
                     for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
                     const float* mq = f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip));
-                    if (layer_gu_class_[ip] == 1) {
+                    if (skip_mlp_f16) {
                         r9700::k_r9700_attnres_norm_quant_q8pin<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
                             bp, nb, cur, mq, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
                             xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
@@ -9857,7 +9861,7 @@ private:
                         r9700::k_r9700_loop_ctrl_up_q8_noatomic<1><<<dim3(36, B, 1), 256, 0, stream_>>>(
                             FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
                             MutFPtr3{{mlpin, nullptr, nullptr}}, B, D);
-                        if (layer_gu_class_[ip] == 1) {
+                        if (skip_mlp_f16) {
                             r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
                                 FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
                                 MutFPtr3{{mlpin, nullptr, nullptr}},
@@ -9871,7 +9875,7 @@ private:
                             r9700_mlpin_q8_done = true;
                             fused_router_f16 = true;
                         }
-                    } else if (layer_gu_class_[ip] == 1) {
+                    } else if (skip_mlp_f16) {
                         r9700::k_r9700_loop_ctrl_up_norm_quant_q8<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
                             FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
                             MutFPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
@@ -9894,7 +9898,7 @@ private:
                         bp, nb, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
                         MutFPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_inv_c, ctrl_inv_m, B, D);
                     run_loop_ctrl(mlpin, 3, mcp, /*skip_rms=*/true);
-                    if (layer_gu_class_[ip] == 1) {
+                    if (skip_mlp_f16) {
                         r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
                             FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
                             xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
@@ -9954,7 +9958,7 @@ private:
                 }
                 dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
                 r9700_defer_topk_dir = false;
-                r9700_defer_topk_hyb = (layer_is_sf4_mx8 && !tail_a.on && B >= 2 && B <= 15 && !ep2_active_ && layer_all_gpu_[ip] &&
+                r9700_defer_topk_hyb = ((layer_is_sf4_mx8 || layer_is_sk_kcoal) && !tail_a.on && B >= 2 && B <= 15 && !ep2_active_ && layer_all_gpu_[ip] &&
                                         c_.top_k == 8 && c_.n_experts == 128 && r9700_->d_moe_small_eids.dev_ptr != nullptr);
                 if (!r9700_defer_topk_dir && !r9700_defer_topk_hyb) {
                     r9700::k_r9700_router_topk8_w32<<<B, 32, 0, stream_>>>(rlog, gb, tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
@@ -10053,7 +10057,7 @@ private:
                                                (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                                layer_dn_class_[ip] == layer_gu_class_[ip]);
                 const bool use_r9700_sk_dir = (layer_is_sk_fast && !exact_rows_ && !use_r9700_q8_dir);
-                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1)) {
+                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1) && !use_r9700_sk_dir) {
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 }
                 const bool use_nt = (!use_r9700_q8_dir && !use_r9700_sk_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
@@ -10069,16 +10073,17 @@ private:
                         r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
                             mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
                     }
+                    static const bool keep_ypart_dbg_sk = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
+                    const bool will_fuse_w2_sk = (B <= 4 && !(visit == 0 && keep_ypart_dbg_sk));
                     pmark(6);
-                    r9700::k_r9700_moe_direct_w13_sk_q8<<<dim3((c_.inter + 15) / 16, B * c_.top_k), 256, 0, stream_>>>(
+                    r9700::k_r9700_moe_direct_w13_sk_q8<<<dim3((c_.inter + 15) / 16, B * c_.top_k), 128, 0, stream_>>>(
                         d_exps, tk_i, xq, xs, xp,
                         reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
                         reinterpret_cast<float*>(sc_act_d_.dev_ptr),
-                        reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        will_fuse_w2_sk ? nullptr : reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
                         B, c_.top_k, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
                     pmark(7);
-                    static const bool keep_ypart_dbg_sk = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
-                    if (B <= 4 && !(visit == 0 && keep_ypart_dbg_sk)) {
+                    if (will_fuse_w2_sk) {
                         if (all_distinct_slots && rec_slot < 0) {
                             const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
                             r9700::k_r9700_moe_direct_w2_sk_fused_256cta<true><<<dim3(256, B), 256, 0, stream_>>>(
@@ -10376,8 +10381,9 @@ private:
                 const bool use_r9700_kcoal_moe = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
                                                   B <= 256 && D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                                   r9700_->d_moe_small_eids.dev_ptr != nullptr &&
-                                                  (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
-                                                  layer_dn_class_[ip] == layer_gu_class_[ip]);
+                                                  (((layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                                                    layer_dn_class_[ip] == layer_gu_class_[ip]) ||
+                                                   layer_is_sk_kcoal));
                 if (use_r9700_kcoal_moe) {
                     int32_t* small_eids = reinterpret_cast<int32_t*>(r9700_->d_moe_small_eids.dev_ptr);
                     r9700::MoeTile16* tiles = reinterpret_cast<r9700::MoeTile16*>(r9700_->d_moe_tiles.dev_ptr);
@@ -10388,7 +10394,7 @@ private:
                     int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
                     float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
                     const bool is_sf4 = (layer_gu_class_[ip] == 1);
-                    if (is_sf4) {
+                    if (is_sf4 || layer_is_sk_kcoal) {
                         if (!r9700_mlpin_q8_done) {
                             r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
                                 mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
@@ -10401,7 +10407,20 @@ private:
                     const dim3 g_k2((D + 63) / 64, max_small);
                     uint8_t* xf = reinterpret_cast<uint8_t*>(sc_x_q8_.dev_ptr);
                     float*   xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
-                    if (B <= 4) {
+                    if (B <= 2 && layer_is_sk_kcoal) {
+                        if (r9700_defer_topk_hyb) {
+                            r9700::k_r9700_router_topk8_buckets_hybrid<2><<<1, 256, 0, stream_>>>(
+                                rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, d_off, d_btk, d_s2b, small_eids, tiles, meta, B, c_.route_scale, 4096);
+                        } else {
+                            r9700::k_r9700_moe_build_hybrid_queues<2><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
+                        }
+                        pmark(6);
+                        r9700::k_r9700_moe_active_w13_kcoal_sk<2><<<g_k13, 256, 0, stream_>>>(
+                            d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, aq, ad, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                        pmark(7);
+                        r9700::k_r9700_moe_active_w2_kcoal_sk<2><<<g_k2, 256, 0, stream_>>>(
+                            d_exps, d_off, small_eids, meta, aq, ad, d_by, D, c_.inter);
+                    } else if (B <= 4) {
                         if (r9700_defer_topk_hyb) {
                             r9700::k_r9700_router_topk8_buckets_hybrid<4><<<1, 256, 0, stream_>>>(
                                 rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, d_off, d_btk, d_s2b, small_eids, tiles, meta, B, c_.route_scale, 4096);
@@ -10409,7 +10428,10 @@ private:
                             r9700::k_r9700_moe_build_hybrid_queues<4><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
                         }
                         pmark(6);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w13_kcoal_sk<4><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, aq, ad, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w13_kcoal<1, 4><<<g_k13, 256, 0, stream_>>>(
                                 d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
                         } else {
@@ -10417,7 +10439,10 @@ private:
                                 d_exps, d_off, d_btk, small_eids, meta, nullptr, nullptr, nullptr, mlpf16, nullptr, nullptr, d_act, D, c_.inter, -1, c_.situ_beta, c_.situ_lb);
                         }
                         pmark(7);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w2_kcoal_sk<4><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, d_by, D, c_.inter);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w2_kcoal<1, 4><<<g_k2, 256, 0, stream_>>>(
                                 d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
                         } else {
@@ -10431,11 +10456,14 @@ private:
                         } else {
                             r9700::k_r9700_moe_build_hybrid_queues<8><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
                         }
-                        if (B > 8) {
+                        if (!layer_is_sk_kcoal && B > 8) {
                             r9700::k_r9700_quant_f32_to_fp8_32<<<(B * (D >> 5) + 31) / 32, 256, 0, stream_>>>(mlpin, xf, xd, B * (D >> 5));
                         }
                         pmark(6);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w13_kcoal_sk<8><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, aq, ad, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w13_kcoal<1, 8><<<g_k13, 256, 0, stream_>>>(
                                 d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
                             if (B > 8) {
@@ -10451,7 +10479,10 @@ private:
                             }
                         }
                         pmark(7);
-                        if (is_sf4) {
+                        if (layer_is_sk_kcoal) {
+                            r9700::k_r9700_moe_active_w2_kcoal_sk<8><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, d_by, D, c_.inter);
+                        } else if (is_sf4) {
                             r9700::k_r9700_moe_active_w2_kcoal<1, 8><<<g_k2, 256, 0, stream_>>>(
                                 d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
                             if (B > 8) {
@@ -12458,6 +12489,7 @@ private:
                  c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                  (r9700_->q8_router_ready || trunk_bf16_.count(p + ".mlp.gate.weight") > 0) &&
                  (layer_is_sf4_mx8 || layer_is_sk_fast));
+            const bool skip_mlp_f16 = (layer_gu_class_[ip] == 1 || (layer_is_sk_fast && r9700_->q8_router_ready && (use_direct_moe || layer_is_sk_kcoal)));
             bool fused_router_f16 = false;
             bool r9700_mlpin_q8_done = false;
             if (use_r9700_fast_rq) {
@@ -12470,7 +12502,7 @@ private:
                     const int nb = static_cast<int>(blk_ptrs.size());
                     for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
                     const float* mq = f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip));
-                    if (layer_gu_class_[ip] == 1) {
+                    if (skip_mlp_f16) {
                         r9700::k_r9700_attnres_norm_quant_q8pin<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
                             bp, nb, cur, mq, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
                             xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
@@ -12515,7 +12547,7 @@ private:
                         r9700::k_r9700_loop_ctrl_up_q8_noatomic<1><<<dim3(36, B, 1), 256, 0, stream_>>>(
                             FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
                             MutFPtr3{{mlpin, nullptr, nullptr}}, B, D);
-                        if (layer_gu_class_[ip] == 1) {
+                        if (skip_mlp_f16) {
                             r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
                                 FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
                                 MutFPtr3{{mlpin, nullptr, nullptr}},
@@ -12529,7 +12561,7 @@ private:
                             r9700_mlpin_q8_done = true;
                             fused_router_f16 = true;
                         }
-                    } else if (layer_gu_class_[ip] == 1) {
+                    } else if (skip_mlp_f16) {
                         r9700::k_r9700_loop_ctrl_up_norm_quant_q8<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
                             FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
                             MutFPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
@@ -12552,7 +12584,7 @@ private:
                         bp, nb, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
                         MutFPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_inv_c, ctrl_inv_m, B, D);
                     run_loop_ctrl_one(mlpin, 3, mcp, /*skip_rms=*/true);
-                    if (layer_gu_class_[ip] == 1) {
+                    if (skip_mlp_f16) {
                         r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
                             FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
                             xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
@@ -12642,7 +12674,7 @@ private:
                                                (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                                layer_dn_class_[ip] == layer_gu_class_[ip]);
                 const bool use_r9700_sk_dir = (layer_is_sk_fast && !exact_rows_ && !use_r9700_q8_dir);
-                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1)) {
+                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1) && !use_r9700_sk_dir) {
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 }
                 const bool use_nt = (!use_r9700_q8_dir && !use_r9700_sk_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
@@ -12658,16 +12690,17 @@ private:
                         r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
                             mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
                     }
+                    static const bool keep_tree_ypart_dbg_sk = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
+                    const bool will_fuse_w2_sk = (B <= 4 && !(visit == 0 && keep_tree_ypart_dbg_sk));
                     pm(6);
-                    r9700::k_r9700_moe_direct_w13_sk_q8<<<dim3((c_.inter + 15) / 16, B * c_.top_k), 256, 0, stream_>>>(
+                    r9700::k_r9700_moe_direct_w13_sk_q8<<<dim3((c_.inter + 15) / 16, B * c_.top_k), 128, 0, stream_>>>(
                         d_exps, tk_i, xq, xs, xp,
                         reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
                         reinterpret_cast<float*>(sc_act_d_.dev_ptr),
-                        reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        will_fuse_w2_sk ? nullptr : reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
                         B, c_.top_k, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
                     pm(7);
-                    static const bool keep_tree_ypart_dbg_sk = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
-                    if (B <= 2 && !(visit == 0 && keep_tree_ypart_dbg_sk)) {
+                    if (will_fuse_w2_sk) {
                         r9700::k_r9700_moe_direct_w2_sk_fused_256cta<false><<<dim3(256, B), 256, 0, stream_>>>(
                             d_exps, tk_i, tk_w,
                             reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
