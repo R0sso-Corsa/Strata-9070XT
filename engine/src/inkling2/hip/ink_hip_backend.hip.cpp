@@ -3373,7 +3373,12 @@ public:
         return cap;
     }
 
-    int rx9070_stepdown_pos() const noexcept { return has_df2_ ? 32768 : 49152; }
+    int rx9070_shrink_pos() const noexcept { return has_df2_ ? 32768 : 49152; }
+    int rx9070_stepdown_pos() const noexcept {
+        const int base = rx9070_shrink_pos();
+        const int pregrown = glob_pools_.empty() ? 0 : (glob_pools_[0].cap_pages * kKvPageTokens);
+        return std::max(base, pregrown);
+    }
 
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
         const int B_tot = batch.n_tokens;
@@ -3431,7 +3436,7 @@ public:
                 logit_cursor += static_cast<size_t>(sub_want);
             }
             if (r9700_ && r9700_->cfg.rx9070_16g && scratch_B_ > kTreeMaxM &&
-                !batch.pos.empty() && batch.pos.back() >= rx9070_stepdown_pos() &&
+                !batch.pos.empty() && batch.pos.back() >= rx9070_shrink_pos() &&
                 !batch.want_logits.empty() && batch.want_logits.back() != 0) {
                 if (!shrink_prefill_scratch_to(kTreeMaxM, err)) return false;
             }
@@ -3496,7 +3501,7 @@ public:
                 }
             }
             if (r9700_ && r9700_->cfg.rx9070_16g && scratch_B_ > kTreeMaxM &&
-                !batch.pos.empty() && batch.pos.back() >= rx9070_stepdown_pos() &&
+                !batch.pos.empty() && batch.pos.back() >= rx9070_shrink_pos() &&
                 !batch.want_logits.empty() && batch.want_logits.back() != 0) {
                 if (!shrink_prefill_scratch_to(kTreeMaxM, err)) return false;
             }
