@@ -333,7 +333,7 @@ struct VisitKvPool {
                 new_cap = std::min(max_total_pages, std::max(min_pages, cap_pages + step));
             }
             if (min_vram_headroom > 0) {
-                const int step_cap = std::min(max_total_pages, std::max(min_pages, cap_pages + std::max(128, max_slots * 8)));
+                const int step_cap = std::min(max_total_pages, std::max(min_pages, cap_pages + std::max(max_grow_step > 0 ? max_grow_step : 128, max_slots * 8)));
                 if (new_cap > step_cap) new_cap = step_cap;
                 const size_t sc_b = is_fp8 ? (static_cast<size_t>(new_cap) * kKvPageTokens * sizeof(float) * 2u) : 0u;
                 const size_t need_step = static_cast<size_t>(new_cap) * page_b * 2u + sc_b;
@@ -1056,6 +1056,9 @@ public:
         const std::string unemb_k = "model.llm.unembed.weight";
         const bool rx9070_host_embed = (r9700_ && r9700_->cfg.rx9070_16g &&
                                         r9700::detail::parse_env_truthy("STRATA_INK_RX9070_HOST_EMBED", true));
+        const bool rx9070_host_unembed = (r9700_ && r9700_->cfg.rx9070_16g &&
+                                          r9700_->cfg.q4_screen && !r9700_->cfg.exact &&
+                                          r9700::detail::parse_env_truthy("STRATA_INK_RX9070_HOST_UNEMBED", true));
 
         for (const auto& kv : model.m.trunk) {
             const std::string& name = kv.first;
@@ -1063,9 +1066,13 @@ public:
             if (name == embed_k || name == unemb_k) {
                 GpuPackedTensor pt;
                 pt.info = ti;
-                if (name == embed_k && (model.m.embed_host_tail || rx9070_host_embed) && ti.bytes > 0) {
-                    // compact GGUF trunk (GSQ-RCO files): the 0.9 GB embedding table stays in pinned mapped host RAM, a lookup reads one 4.6 KB row over PCIe
-                    if (!hip_ok(alloc_gpu_buffer(pt.buf, ti.bytes, true, true), "alloc host embed", err)) return false;
+                const bool host_map_this =
+                    (name == embed_k && (model.m.embed_host_tail || rx9070_host_embed)) ||
+                    (name == unemb_k && rx9070_host_unembed);
+                if (host_map_this && ti.bytes > 0) {
+                    // compact GGUF trunk (GSQ-RCO files): keep 442 MiB embed / 342 MiB unembed (when q4_screen rescores ~512 rows) in pinned mapped host RAM
+                    if (!hip_ok(alloc_gpu_buffer(pt.buf, ti.bytes, true, true),
+                                name == embed_k ? "alloc host embed" : "alloc host unembed", err)) return false;
                     std::memcpy(pt.buf.host_ptr, sec1.data() + ti.off, ti.bytes);
                 } else if (!upload_raw(pt.buf, sec1.data() + ti.off, ti.bytes, err)) return false;
                 packed_trunk_[name] = pt;
@@ -2594,13 +2601,13 @@ public:
                     static_cast<size_t>(c_.n_swa_visits) * max_slots_ * max_swa_pages * page_tot_b;
                 const bool is_rx9070 = r9700_->cfg.rx9070_16g;
                 const size_t pregrow_headroom = is_rx9070
-                    ? (static_cast<size_t>(std::max(256, r9700::detail::parse_env_int("STRATA_INK_RX9070_KV_PREGROW_HEADROOM_MIB", 1024))) << 20)
+                    ? (static_cast<size_t>(std::max(256, r9700::detail::parse_env_int("STRATA_INK_RX9070_KV_PREGROW_HEADROOM_MIB", 1536))) << 20)
                     : (2560ULL << 20);
                 const int pregrow_glob_cap = is_rx9070
-                    ? std::max(0, r9700::detail::parse_env_int("STRATA_INK_RX9070_KV_PREGROW_MAX_PAGES", 512))
+                    ? std::max(0, r9700::detail::parse_env_int("STRATA_INK_RX9070_KV_PREGROW_MAX_PAGES", 2048))
                     : (max_slots_ * max_glob_pages);
                 const int grow_step = is_rx9070
-                    ? std::max(0, r9700::detail::parse_env_int("STRATA_INK_RX9070_KV_GROW_STEP", 64))
+                    ? std::max(0, r9700::detail::parse_env_int("STRATA_INK_RX9070_KV_GROW_STEP", 128))
                     : 0;
                 if (is_rx9070 && grow_step > 0) {
                     for (auto& p : glob_pools_) p.max_grow_step = grow_step;
