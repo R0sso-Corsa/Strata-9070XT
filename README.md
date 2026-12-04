@@ -1,3 +1,111 @@
+# Strata-9070XT — AMD Radeon RX 9070 XT (`gfx1201` / RDNA4) Optimizations
+
+An optimization fork/branch of [Strata](https://github.com/Niko1221/Strata) (`main` @ `03bb4f48b`, MIT License) built for **`strata-inkling`** running `Inkling-2-Mini-SQ-10.strata` on the **16 GB AMD Radeon RX 9070 XT** (`gfx1201`, 640 GB/s GDDR6, Windows WDDM) up to full **128K context** with **DFlash 2** speculative decoding.
+
+> **Full diff vs upstream `main`:** [compare `main...gfx1201-9070xt`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/main...gfx1201-9070xt)
+
+## Why This Project Exists
+
+Upstream Strata's fast RDNA4 path (`STRATA_INK_R9700`) gates on `>= 28 GiB` VRAM and `"R9700"` in the GPU name. On a 16 GB RX 9070 XT under Windows WDDM (~11.5–11.8 GiB usable per-process Dedicated VRAM before VidMm spills allocations across PCIe into Shared RAM), `Inkling-2-Mini-SQ-10` (~8.60 GB experts) previously:
+- Fell back to slower generic HIP kernels (`~70–75 tok/s` short context, `~24–34 tok/s` at 32K–65K).
+- Used LDS/shuffle-heavy `S2_K` / `S3_K` dequantization and scalar MoE paths on mixed layers.
+- Recomputed FP16 dequantized attention in split-KV decode and prefill rather than native RDNA4 FP8 WMMA.
+- Triggered synchronous mid-prefill KV pool reallocations and WDDM Dedicated-to-Shared PCIe spillover past 32K–64K context.
+
+## How It Works
+
+### 1. Opt-In 16 GB `gfx1201` Hardware Gate (`ink_hip_r9700_cfg.hpp`)
+- Opt-in via `STRATA_INK_RX9070=1` (`device_is_verified_rx9070`: discrete `gfx1201`, `>= 24` WGPs/CUs, `>= 12 GiB` VRAM), leaving all other GPUs completely untouched.
+- Enables the VRAM-lean RDNA4 fast stack (`q8_trunk`, `fused_rel_attn`, `gqa4_attn`, `kcoal_moe`, `q4_screen`, `df2_fast`, `sk_q8_moe`, `cand_rows`) while keeping redundant shadow weight buffers (`fp8_trunk`, `fp8_moe`) disabled.
+
+### 2. WDDM-Aware 16 GB VRAM Residency & Pre-Grow-Aware Prefill (`ink_hip_backend.hip.cpp`, `ink_hip_r9700_state.hpp`)
+- **Shadow buffer elimination:** Deletes `1.61 GiB` `sc_rel_bias_` via fused relative-position attention and frees BF16 trunk weights immediately after building the `Q8_g32` trunk.
+- **Selective host-mapping:** Maps cold lookup tables into pinned host memory — `model.llm.embed.weight` (`-442.5 MiB`), `PromptCkpt` KV (`-122.3 MiB`), and `model.llm.unembed.weight` (`-341.6 MiB` when `q4_screen=1`, since `q4_screen` rescores only ~512 candidate rows/token over PCIe at zero decode cost).
+- **Pre-grown global FP8 KV pools:** Pre-grows global FP8 KV pools upfront up to `2048` pages (`128K` tokens, `1536 MiB` headroom guard, `grow_step=128`) to prevent synchronous mid-prefill reallocation spikes and WDDM PCIe fragmentation/eviction.
+- **Pre-grow-aware chunk scheduling:** `rx9070_stepdown_pos()` keeps `CHUNK=2048` prefill active across the entire prompt whenever pre-grown global KV already covers the context, then `shrink_prefill_scratch_to(kTreeMaxM)` releases prefill scratch (`2048 -> 16`) before decode begins.
+
+### 3. Zero-LDS RDNA4 `sdot4_i32` MoE Across All 24/24 Layers (`ink_hip_r9700_v2.hip.h`, `ink_hip_codecs.hip.h`)
+- Unlocks native `S2_K`, `S3_K`, and per-expert `SF4` fast paths across all **24/24** MoE layers of `SQ-10` (removing the FP16 LUT fallback on the 8 mixed `S_K+SF4` layers).
+- **Single-token & small-batch decode (`B=1..4`):** `k_r9700_moe_direct_w13_sk_q8` + `k_r9700_moe_direct_w2_sk_fused_256cta` eliminate LDS LUTs and warp shuffles via pure-VALU `{0,8,4,12}` activation byte permutation (`perm_u4_08412`, `unpack_s2_16_08412`, `unpack_s3_16_08412`) and aligned 32-bit superblock loads.
+- **Batched decode & tree verify (`B=2..8`, `--parallel` & DFlash 2):** K-coalesced active-expert kernels (`k_r9700_moe_active_{w13,w2}_kcoal_sk<2|4|8>`) plus fused `k_r9700_moe_reduce_shortconv4_tree_post` stream each unique active expert's weights once per batch.
+
+### 4. Native `gfx1201` 389-TFLOPS FP8 WMMA Global Attention (`ink_hip_r9700_v2.hip.h`, `ink_hip_backend.hip.cpp`)
+- **Vectorized FP8 unpack:** Uses RDNA4 `v_cvt_pk_f32_fp8` (`fp8x4_kv_to_f4`) and page-uniform wide `uint4` loads on short/fallback attention paths.
+- **Global Prefill (`pos >= 2048`):** `k_r9700_flash_gqa4_prefill_fp8_wmma` executes native `__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12` directly on raw `uint4` FP8 KV pages with `v_scales`-folded FP8 softmax.
+- **Global Decode & Tree Verify (`>=16K` Plain / `>=2K` DFlash 2):** `k_r9700_flash_gqa4_wmma16_fp8_part<IS_TREE, GQA, BM_Q>` fits in `16,320 B <= 16,384 B` LDS for **4 CTAs/WGP** (2× occupancy), overlaps V global prefetch before `Q·K^T`, transposes V in-register (`__shfl_xor` + `v_perm_b32`), and scales up to **64 KV splits** at `>=48K` (`~6.0 ms` `attn` at `128K`, ~80–85% of the RX 9070 XT's 640 GB/s GDDR6 bandwidth roofline).
+
+### 5. Low-Overhead Decode & DFlash 2 Speculative Decoding (`ink_hip_backend.hip.cpp`)
+- `prefers_candidate_rows()` keeps `Q4_g32` screen + top-128 candidate rescoring on GPU at `B=1`, eliminating 200K FP32 D2H logits copies (`+15–21%` plain decode).
+- Paired with `dflash2.safetensors` (`M=8` verify cap at long context, 64-split global verify) to sustain **150–198 tok/s** from 4K to 128K context.
+
+## Measured Benchmarks (`Inkling-2-Mini-SQ-10.strata`, RX 9070 XT 16 GB, Windows WDDM)
+
+Run with `--kv fp8 --fast-kernels --gen 128` on commit `8f684a77b` (for comparison, baseline `0.1.70`/`0.1.72` runs ~`70–75 tps` at 512, `~46–60 tps` at 16K, and `~24–34 tps` at 32K–65K):
+
+| Context | Plain Prefill (`--draft off`) | Plain Decode (`--draft off`) | DFlash 2 Prefill (`--draft auto`) | DFlash 2 Decode (`--draft auto`) |
+| --- | ---: | ---: | ---: | ---: |
+| **512** (`ctx=32K`) | 2,009.2 ppts (0.25s) | 118.1 tps (`--parallel 4`: **311.5 tps** agg) | 2,222.7 ppts (0.23s) | 134.5 tps |
+| **4K** (`ctx=32K`) | 3,591.4 ppts (1.14s) | 113.8 tps | 3,678.4 ppts (1.11s) | **198.2 tps** |
+| **16K** (`ctx=32K`) | 3,607.4 ppts (4.54s) | 111.6 tps | — | — |
+| **32K** (`ctx=64K`) | 3,377.8 ppts (9.70s) | 106.0 tps | 3,365.3 ppts (9.74s) | **187.8 tps** |
+| **65K** (`ctx=96K`) | 2,925.6 ppts (22.40s) | 97.2 tps | 2,896.6 ppts (22.62s) | **152.9 tps** |
+| **128K** (`ctx=128K`) | 2,329.8 ppts (54.94s) | **84.7 tps** | 2,318.1 ppts (55.22s) | **151.8 tps** |
+
+**Verification gates (`8f684a77b`):** `--selfcheck` PASS · `ref32` Mean KLD `0.003165` (`96.77%` Top-1, `PPL 6.202`) · `ref512` KLD `0.000000` (`100%`) · `ref2048` KLD `0.000074` (`100%`) · `--spec-check 64` (`ref32`, `2K`) & `--spec-check 32` (`16K`) `identical`.
+
+## Building & Running on RX 9070 XT (Windows HIP / ROCm)
+
+### Build `strata-inkling` (`gfx1201`)
+
+```powershell
+cmake -S engine/src/inkling2 -B build-inkling-hip-win -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DSTRATA_ENABLE_HIP=ON `
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201
+cmake --build build-inkling-hip-win --target strata-inkling
+```
+
+### Run / Benchmark
+
+```powershell
+# Set HIP_VISIBLE_DEVICES="1" if an integrated GPU occupies ordinal 0
+$env:HIP_VISIBLE_DEVICES = "1"
+$env:STRATA_INK_RX9070 = "1"
+$env:STRATA_INK_FAST_KERNELS = "1"
+
+.\build-inkling-hip-win\strata-inkling.exe --selfcheck `
+  -m path\to\Inkling-2-Mini-SQ-10.strata `
+  --max-context 131072 --kv fp8 --fast-kernels
+
+.\build-inkling-hip-win\strata-inkling.exe --bench --prompt 32768 --gen 128 `
+  -m path\to\Inkling-2-Mini-SQ-10.strata `
+  --max-context 131072 --kv fp8 --fast-kernels --draft auto
+```
+
+### Key Runtime Toggles
+
+| Env Var | Default (`RX9070=1`) | Purpose |
+| --- | --- | --- |
+| `STRATA_INK_RX9070` | `0` (opt-in) | Master gate for 16 GB `gfx1201` RX 9070 / RX 9070 XT optimizations |
+| `STRATA_INK_R9700_EXACT` | `0` | Lossless mode (bit-identical to baseline `RX9070=0`) |
+| `STRATA_INK_R9700_FP8_PF_ATTN` | `1` | Native FP8 WMMA global prefill FlashAttention (`pos >= 2048`) |
+| `STRATA_INK_R9700_FP8_DEC_ATTN` | `1` | Native FP8 WMMA global decode (`>=16K`) and tree-verify (`>=2K`) |
+| `STRATA_INK_RX9070_HOST_UNEMBED` | `1` | Host-map `unembed.weight` (`-341.6 MiB` VRAM when `q4_screen=1`) |
+| `STRATA_INK_RX9070_KV_PREGROW_MAX_PAGES` | `2048` | Pre-grow global FP8 KV pages upfront (`2048` pages = 128K tokens) |
+| `STRATA_INK_R9700_Q6_TRUNK` | `0` (opt-in) | Optional Q6 trunk quantization (`~+4–5 tps` short decode, `+493 MiB` VRAM) |
+
+## Modified Files vs Upstream `main`
+
+- [`engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp`](engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp) — `rx9070_16g` hardware verification and feature defaults
+- [`engine/src/inkling2/hip/ink_hip_r9700_state.hpp`](engine/src/inkling2/hip/ink_hip_r9700_state.hpp) — R9700/RX9070 scratch & prefill state sizing
+- [`engine/src/inkling2/hip/ink_hip_r9700_v2.hip.h`](engine/src/inkling2/hip/ink_hip_r9700_v2.hip.h) — Zero-LDS `{0,8,4,12}` `S2_K`/`S3_K`/`SF4` MoE, `kcoal_sk`, and native FP8 WMMA prefill/decode/verify FlashAttention kernels
+- [`engine/src/inkling2/hip/ink_hip_codecs.hip.h`](engine/src/inkling2/hip/ink_hip_codecs.hip.h) — Lossless FP16 LUTs and `BM=128` (`m_tiles=8`) prefill LUT helpers
+- [`engine/src/inkling2/hip/ink_hip_backend.hip.cpp`](engine/src/inkling2/hip/ink_hip_backend.hip.cpp) — Dispatch logic, WDDM KV pre-grow/headroom guards, host-mapped embed/unembed/ckpt, `prefers_candidate_rows()`, and adaptive scratch shrink
+
+---
+
+<sub>Original upstream **Strata** documentation follows below.</sub>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
