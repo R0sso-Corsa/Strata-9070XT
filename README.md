@@ -40,16 +40,18 @@ Upstream Strata's fast RDNA4 path (`STRATA_INK_R9700`) gates on `>= 28 GiB` VRAM
 
 ## Measured Benchmarks (`Inkling-2-Mini-SQ-10.strata`, RX 9070 XT 16 GB, Windows WDDM)
 
-Run with `--kv fp8 --fast-kernels --gen 128` on commit `8f684a77b` (for comparison, baseline `0.1.70`/`0.1.72` runs ~`70–75 tps` at 512, `~46–60 tps` at 16K, and `~24–34 tps` at 32K–65K):
+Optimized numbers: `--kv fp8 --fast-kernels --gen 128` on commit `8f684a77b`. **Pre-optimization** numbers: the unmodified upstream source build (`0.1.72`, `STRATA_INK_RX9070=0`, `--kv fp8 --draft off`, hipBLASLt on); see the notes below the table for the long-context baselines.
 
-| Context | Plain Prefill (`--draft off`) | Plain Decode (`--draft off`) | DFlash 2 Prefill (`--draft auto`) | DFlash 2 Decode (`--draft auto`) |
-| --- | ---: | ---: | ---: | ---: |
-| **512** (`ctx=32K`) | 2,009.2 ppts (0.25s) | 118.1 tps (`--parallel 4`: **311.5 tps** agg) | 2,222.7 ppts (0.23s) | 134.5 tps |
-| **4K** (`ctx=32K`) | 3,591.4 ppts (1.14s) | 113.8 tps | 3,678.4 ppts (1.11s) | **198.2 tps** |
-| **16K** (`ctx=32K`) | 3,607.4 ppts (4.54s) | 111.6 tps | — | — |
-| **32K** (`ctx=64K`) | 3,377.8 ppts (9.70s) | 106.0 tps | 3,365.3 ppts (9.74s) | **187.8 tps** |
-| **65K** (`ctx=96K`) | 2,925.6 ppts (22.40s) | 97.2 tps | 2,896.6 ppts (22.62s) | **152.9 tps** |
-| **128K** (`ctx=128K`) | 2,329.8 ppts (54.94s) | **84.7 tps** | 2,318.1 ppts (55.22s) | **151.8 tps** |
+| Context | Pre-Opt Prefill | Pre-Opt Decode | Plain Prefill (`--draft off`) | Plain Decode (`--draft off`) | DFlash 2 Prefill (`--draft auto`) | DFlash 2 Decode (`--draft auto`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **512** (`ctx=32K`) | 2,226.5 ppts | 70.7 tps | 2,009.2 ppts (0.25s) | **118.1 tps** (1.67×; `--parallel 4`: **311.5 tps** agg) | 2,222.7 ppts (0.23s) | 134.5 tps |
+| **4K** (`ctx=32K`) | 2,500.7 ppts | 69.9 tps | **3,591.4 ppts** (1.14s, 1.44×) | **113.8 tps** (1.63×) | 3,678.4 ppts (1.11s) | **198.2 tps** |
+| **16K** (`ctx=32K`) | 2,337.0 ppts | 45.9 tps | **3,607.4 ppts** (4.54s, 1.54×) | **111.6 tps** (2.43×) | — | — |
+| **32K** (`ctx=64K`) | ~1,800 ppts¹ | 34.2 tps | **3,377.8 ppts** (9.70s, ~1.9×) | **106.0 tps** (3.10×) | 3,365.3 ppts (9.74s) | **187.8 tps** |
+| **65K** (`ctx=96K`) | ~1,380 ppts¹ (~47.6s) | ~25 tps² | **2,925.6 ppts** (22.40s, ~2.1×) | **97.2 tps** (~3.9×) | 2,896.6 ppts (22.62s) | **152.9 tps** |
+| **128K** (`ctx=128K`) | ~1,160 ppts³ (~110s) | ~19.5 tps³ | **2,329.8 ppts** (54.94s, ~2.0×) | **84.7 tps** (~4.3×) | 2,318.1 ppts (55.22s) | **151.8 tps** |
+
+<sub>¹ The stock build was not run at 32K/65K with prefill timing; these are the first opt-in `RX9070=1` runs before any kernel work (1,804.4 ppts @ 32K, 1,377.1 ppts @ 65K), an upper bound for stock. ² Stock server log: ~24.7 tps at 86K context, ~41 tps at 52K. ³ Earliest filled-128K run (Step 8, before the attention and KV-residency work): 1,163.2 ppts / 19.5 tps; stock could not hold 128K without host spill. Stock had no DFlash 2 sidecar, so there's no DFlash 2 baseline; the stock DSpark drafter gave 63.6 tps at 512.</sub>
 
 **Verification gates (`8f684a77b`):** `--selfcheck` PASS · `ref32` Mean KLD `0.003165` (`96.77%` Top-1, `PPL 6.202`) · `ref512` KLD `0.000000` (`100%`) · `ref2048` KLD `0.000074` (`100%`) · `--spec-check 64` (`ref32`, `2K`) & `--spec-check 32` (`16K`) `identical`.
 
