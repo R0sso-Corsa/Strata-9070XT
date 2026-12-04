@@ -567,7 +567,10 @@ public:
     }
 
     bool supports_sampled_spec() const noexcept override {
-        if (r9700_ != nullptr) return r9700_->cfg.spec_opt && has_dspark_;
+        if (r9700_ != nullptr) {
+            static const bool df2_sampled_on = r9700::detail::parse_env_truthy("STRATA_INK_R9700_DF2_SAMPLED", true);
+            return r9700_->cfg.spec_opt && (has_dspark_ || (r9700_v2() && has_df2_ && df2_sampled_on));
+        }
         return halo_ && halo_->cfg.sampled_tree && has_dspark_;
     }
 
@@ -1058,7 +1061,7 @@ public:
                                         r9700::detail::parse_env_truthy("STRATA_INK_RX9070_HOST_EMBED", true));
         const bool rx9070_host_unembed = (r9700_ && r9700_->cfg.rx9070_16g &&
                                           r9700_->cfg.q4_screen && !r9700_->cfg.exact &&
-                                          r9700::detail::parse_env_truthy("STRATA_INK_RX9070_HOST_UNEMBED", true));
+                                          r9700::detail::parse_env_truthy("STRATA_INK_RX9070_HOST_UNEMBED", false));
 
         for (const auto& kv : model.m.trunk) {
             const std::string& name = kv.first;
@@ -4839,10 +4842,17 @@ public:
         launch_r9700_q4_head(h_src, want_idx_dev, M, M, mode, out_val128, out_idx128, out_fin, out_argmax, out_df2_cand, out_df2_tail, already_quant, ext_xq, ext_xs);
     }
 
-    int df2_spec_step_greedy_r9700(
+    int df2_spec_step_r9700_impl(
         int slot, int32_t anchor_tok, int anchor_pos, int max_emit,
+        bool sampled, float temperature, int top_k, float top_p, float min_p,
+        uint64_t rng_seed, uint64_t rng_offset,
         int32_t* out_emitted, int* out_drafted, std::string& err) {
         if (!r9700_v2() || !r9700_->cfg.spec_opt || !has_df2_ || !df2_ || max_emit <= 1 || out_emitted == nullptr) return 0;
+        if (sampled) {
+            if (temperature <= 0.0f || top_k > 128) return 0;
+            if (!r9700_->d_st_tok.dev_ptr || !r9700_->d_st_par.dev_ptr ||
+                !r9700_->d_st_qprob.dev_ptr || !r9700_->d_winpath.dev_ptr) return 0;
+        }
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
         auto& sl = slots_[slot];
         if (anchor_pos < 1 || df2_->hi[slot] < anchor_pos || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
@@ -5105,34 +5115,65 @@ public:
         (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, t_tok, M * 4, hipMemcpyHostToDevice, stream_);
         (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, h_img, M * 4, hipMemcpyHostToDevice, stream_);
 
-        if (!forward_tree_verify(M, slot, kv_gen_sum, err)) return 0;
-
-        int32_t h_argmax[kTreeMaxM];
-        if (!hip_ok(hipMemcpyAsync(h_argmax, d_tree_arg_out_.dev_ptr, M * sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "df2 tree argmax D2H", err) ||
-            !hip_ok(hipStreamSynchronize(stream_), "df2 tree verify sync", err)) {
-            return 0;
-        }
+        if (!forward_tree_verify(M, slot, kv_gen_sum, err, /*sampled_mode=*/sampled)) return 0;
 
         r9700::WinPath16 wp16{};
         WinPath8 wp{};
         wp.n_acc = 0;
         wp16.n_acc = 0;
-        int cur_node = 0;
-        const int acc_cap = std::min(max_emit, 16);
-        while (wp16.n_acc < acc_cap) {
-            const int32_t pred = h_argmax[cur_node];
-            out_emitted[wp16.n_acc] = pred;
-            wp16.idx[wp16.n_acc] = cur_node;
-            wp16.emitted[wp16.n_acc] = pred;
-            if (wp16.n_acc < 8) { wp.idx[wp16.n_acc] = cur_node; wp.n_acc = wp16.n_acc + 1; }
-            ++wp16.n_acc;
-            if (wp16.n_acc >= acc_cap) break;
-            int next_child = -1;
-            for (int j = cur_node + 1; j < M; ++j) {
-                if (t_par[j] == cur_node && t_tok[j] == pred) { next_child = j; break; }
+        if (sampled) {
+            float t_prob[kTreeMaxM];
+            for (int m = 0; m < M; ++m) t_prob[m] = 1.0f;
+            (void)hipMemcpyAsync(r9700_->d_st_tok.dev_ptr, t_tok, M * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
+            (void)hipMemcpyAsync(r9700_->d_st_par.dev_ptr, t_par, M * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
+            (void)hipMemcpyAsync(r9700_->d_st_qprob.dev_ptr, t_prob, M * sizeof(float), hipMemcpyHostToDevice, stream_);
+            const int eff_top_k = (top_k > 0) ? std::min(top_k, 128) : 128;
+            const uint64_t off_use = rng_offset ? rng_offset : (r9700_->rng_ctr[slot] += 64ULL);
+            r9700::k_r9700_tree_verify_stochastic_walk<<<1, 32, 0, stream_>>>(
+                reinterpret_cast<const float*>(r9700_->d_cand_val.dev_ptr),
+                reinterpret_cast<const int32_t*>(r9700_->d_cand_idx.dev_ptr),
+                r9700_->d_cand_fin.dev_ptr,
+                reinterpret_cast<const int32_t*>(r9700_->d_st_tok.dev_ptr),
+                reinterpret_cast<const int32_t*>(r9700_->d_st_par.dev_ptr),
+                reinterpret_cast<const float*>(r9700_->d_st_qprob.dev_ptr),
+                temperature, eff_top_k, top_p, min_p, rng_seed, off_use, M, c_.vocab_unpadded, max_emit,
+                reinterpret_cast<r9700::WinPath16*>(r9700_->d_winpath.dev_ptr));
+            if (!hip_ok(hipMemcpyAsync(&wp16, r9700_->d_winpath.dev_ptr, sizeof(r9700::WinPath16), hipMemcpyDeviceToHost, stream_), "df2 st wp D2H", err) ||
+                !hip_ok(hipStreamSynchronize(stream_), "df2 st wp sync", err)) {
+                return 0;
             }
-            if (next_child < 0) break;
-            cur_node = next_child;
+            if (wp16.n_acc <= 0) {
+                if (wp16.n_acc < 0) { err = "non-finite target logits in sampled df2 tree verify"; return -1; }
+                return 0;
+            }
+            for (int k = 0; k < wp16.n_acc; ++k) {
+                out_emitted[k] = wp16.emitted[k];
+                if (k < 8) { wp.idx[k] = wp16.idx[k]; wp.n_acc = k + 1; }
+            }
+        } else {
+            int32_t h_argmax[kTreeMaxM];
+            if (!hip_ok(hipMemcpyAsync(h_argmax, d_tree_arg_out_.dev_ptr, M * sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "df2 tree argmax D2H", err) ||
+                !hip_ok(hipStreamSynchronize(stream_), "df2 tree verify sync", err)) {
+                return 0;
+            }
+
+            int cur_node = 0;
+            const int acc_cap = std::min(max_emit, 16);
+            while (wp16.n_acc < acc_cap) {
+                const int32_t pred = h_argmax[cur_node];
+                out_emitted[wp16.n_acc] = pred;
+                wp16.idx[wp16.n_acc] = cur_node;
+                wp16.emitted[wp16.n_acc] = pred;
+                if (wp16.n_acc < 8) { wp.idx[wp16.n_acc] = cur_node; wp.n_acc = wp16.n_acc + 1; }
+                ++wp16.n_acc;
+                if (wp16.n_acc >= acc_cap) break;
+                int next_child = -1;
+                for (int j = cur_node + 1; j < M; ++j) {
+                    if (t_par[j] == cur_node && t_tok[j] == pred) { next_child = j; break; }
+                }
+                if (next_child < 0) break;
+                cur_node = next_child;
+            }
         }
 
         const int n_acc = wp16.n_acc;
@@ -5261,6 +5302,26 @@ public:
         sl.sconv_rec_n = n_acc;
         if (out_drafted) *out_drafted = M - 1;
         return n_acc;
+    }
+
+    int df2_spec_step_greedy_r9700(
+        int slot, int32_t anchor_tok, int anchor_pos, int max_emit,
+        int32_t* out_emitted, int* out_drafted, std::string& err) {
+        return df2_spec_step_r9700_impl(
+            slot, anchor_tok, anchor_pos, max_emit,
+            /*sampled=*/false, 0.0f, 0, 1.0f, 0.0f, 0, 0,
+            out_emitted, out_drafted, err);
+    }
+
+    int df2_spec_step_sampled_r9700(
+        int slot, int32_t anchor_tok, int anchor_pos, int max_emit,
+        float temperature, int top_k, float top_p, float min_p,
+        uint64_t rng_seed, uint64_t rng_offset,
+        int32_t* out_emitted, int* out_drafted, std::string& err) {
+        return df2_spec_step_r9700_impl(
+            slot, anchor_tok, anchor_pos, max_emit,
+            /*sampled=*/true, temperature, top_k, top_p, min_p, rng_seed, rng_offset,
+            out_emitted, out_drafted, err);
     }
 
     // Wave-7 Full On-GPU W=4 Multi-Branch Adaptive Beam Tree DSpark Speculative Step (greedy, no penalties)!
@@ -5955,6 +6016,11 @@ public:
         uint64_t rng_seed, uint64_t rng_offset,
         int32_t* out_emitted, int* out_drafted, std::string& err) override {
         if (r9700_) {
+            static const bool df2_sampled_on = r9700::detail::parse_env_truthy("STRATA_INK_R9700_DF2_SAMPLED", true);
+            if (r9700_v2() && r9700_->cfg.spec_opt && has_df2_ && df2_sampled_on) {
+                return df2_spec_step_sampled_r9700(slot, anchor_tok, anchor_pos, max_emit, temperature, top_k, top_p, min_p,
+                                                   rng_seed, rng_offset, out_emitted, out_drafted, err);
+            }
             return dspark_spec_step_sampled_r9700(slot, anchor_tok, anchor_pos, max_emit, temperature, top_k, top_p, min_p,
                                                   rng_seed, rng_offset, out_emitted, out_drafted, err);
         }

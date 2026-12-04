@@ -20,7 +20,7 @@ Upstream Strata's fast RDNA4 path (`STRATA_INK_R9700`) gates on `>= 28 GiB` VRAM
 
 ### 2. WDDM-Aware 16 GB VRAM Residency & Pre-Grow-Aware Prefill (`ink_hip_backend.hip.cpp`, `ink_hip_r9700_state.hpp`)
 - **Shadow buffer elimination:** Deletes `1.61 GiB` `sc_rel_bias_` via fused relative-position attention and frees BF16 trunk weights immediately after building the `Q8_g32` trunk.
-- **Selective host-mapping:** Maps cold lookup tables into pinned host memory — `model.llm.embed.weight` (`-442.5 MiB`), `PromptCkpt` KV (`-122.3 MiB`), and `model.llm.unembed.weight` (`-341.6 MiB` when `q4_screen=1`, since `q4_screen` rescores only ~512 candidate rows/token over PCIe at zero decode cost).
+- **Selective host-mapping:** Maps cold lookup tables into pinned host memory — `model.llm.embed.weight` (`-442.5 MiB`) and `PromptCkpt` KV (`-122.3 MiB`) by default, plus optional `STRATA_INK_RX9070_HOST_UNEMBED=1` (`-341.6 MiB` for greedy `temp=0` low-VRAM runs; kept in GDDR6 VRAM by default so `temp > 0` full-vocab sampling avoids PCIe streaming).
 - **Pre-grown global FP8 KV pools:** Pre-grows global FP8 KV pools upfront up to `2048` pages (`128K` tokens, `1536 MiB` headroom guard, `grow_step=128`) to prevent synchronous mid-prefill reallocation spikes and WDDM PCIe fragmentation/eviction.
 - **Pre-grow-aware chunk scheduling:** `rx9070_stepdown_pos()` keeps `CHUNK=2048` prefill active across the entire prompt whenever pre-grown global KV already covers the context, then `shrink_prefill_scratch_to(kTreeMaxM)` releases prefill scratch (`2048 -> 16`) before decode begins.
 
@@ -35,8 +35,8 @@ Upstream Strata's fast RDNA4 path (`STRATA_INK_R9700`) gates on `>= 28 GiB` VRAM
 - **Global Decode & Tree Verify (`>=16K` Plain / `>=2K` DFlash 2):** `k_r9700_flash_gqa4_wmma16_fp8_part<IS_TREE, GQA, BM_Q>` fits in `16,320 B <= 16,384 B` LDS for **4 CTAs/WGP** (2× occupancy), overlaps V global prefetch before `Q·K^T`, transposes V in-register (`__shfl_xor` + `v_perm_b32`), and scales up to **64 KV splits** at `>=48K` (`~6.0 ms` `attn` at `128K`, ~80–85% of the RX 9070 XT's 640 GB/s GDDR6 bandwidth roofline).
 
 ### 5. Low-Overhead Decode & DFlash 2 Speculative Decoding (`ink_hip_backend.hip.cpp`)
-- `prefers_candidate_rows()` keeps `Q4_g32` screen + top-128 candidate rescoring on GPU at `B=1`, eliminating 200K FP32 D2H logits copies (`+15–21%` plain decode).
-- Paired with `dflash2.safetensors` (`M=8` verify cap at long context, 64-split global verify) to sustain **150–198 tok/s** from 4K to 128K context.
+- `prefers_candidate_rows()` keeps `Q4_g32` screen + top-128 candidate rescoring on GPU at `B=1`, eliminating 200K FP32 D2H logits copies (`+15–21%` plain greedy decode).
+- Paired with `dflash2.safetensors` (`M=8` verify cap at long context, 64-split global verify) to sustain **150–198 tok/s** greedy from 4K to 128K context, and `df2_spec_step_sampled_r9700()` (`supports_sampled_spec()`) runs on-GPU lossless stochastic tree verification (`temp > 0`) for fast Web UI chat without copying 200K logits to the CPU.
 
 ## Measured Benchmarks (`Inkling-2-Mini-SQ-10.strata`, RX 9070 XT 16 GB, Windows WDDM)
 
@@ -93,7 +93,8 @@ $env:STRATA_INK_FAST_KERNELS = "1"
 | `STRATA_INK_R9700_EXACT` | `0` | Lossless mode (bit-identical to baseline `RX9070=0`) |
 | `STRATA_INK_R9700_FP8_PF_ATTN` | `1` | Native FP8 WMMA global prefill FlashAttention (`pos >= 2048`) |
 | `STRATA_INK_R9700_FP8_DEC_ATTN` | `1` | Native FP8 WMMA global decode (`>=16K`) and tree-verify (`>=2K`) |
-| `STRATA_INK_RX9070_HOST_UNEMBED` | `1` | Host-map `unembed.weight` (`-341.6 MiB` VRAM when `q4_screen=1`) |
+| `STRATA_INK_R9700_DF2_SAMPLED` | `1` | On-GPU lossless stochastic DFlash 2 tree verify (`temperature > 0`) |
+| `STRATA_INK_RX9070_HOST_UNEMBED` | `0` (opt-in) | Opt-in host-map `unembed.weight` (`-341.6 MiB` VRAM for greedy low-VRAM; `0` keeps it in GDDR6 for `temp > 0` sampling) |
 | `STRATA_INK_RX9070_KV_PREGROW_MAX_PAGES` | `2048` | Pre-grow global FP8 KV pages upfront (`2048` pages = 128K tokens) |
 | `STRATA_INK_R9700_Q6_TRUNK` | `0` (opt-in) | Optional Q6 trunk quantization (`~+4–5 tps` short decode, `+493 MiB` VRAM) |
 
