@@ -46,12 +46,12 @@ Both builds measured on the same RX 9070 XT (Windows WDDM) with `--kv fp8 --gen 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **512** (`ctx=32K`) | 1,754.6 ppts (0.29s) | 2,009.2 ppts (0.25s, 1.15×) | 73.5 tps | **118.1 tps** (1.61×) | 73.5 tps | **134.5 tps** (1.83×) |
 | **4K** (`ctx=32K`) | 2,300.4 ppts (1.78s) | 3,591.4 ppts (1.14s, 1.56×) | 73.0 tps | **113.8 tps** (1.56×) | 72.0 tps | **198.2 tps** (2.75×) |
-| **16K** (`ctx=32K`) | 2,169.6 ppts (7.55s) | 3,607.4 ppts (4.54s, 1.66×) | 64.9 tps | **111.6 tps** (1.72×) | 64.9 tps | — |
+| **16K** (`ctx=32K`) | 2,169.6 ppts (7.55s) | 3,607.4 ppts (4.54s, 1.66×) | 64.9 tps | **111.6 tps** (1.72×) | 64.9 tps | **157.9 tps** (2.43×) |
 | **32K** (`ctx=64K`) | 1,923.6 ppts (17.03s) | 3,377.8 ppts (9.70s, 1.76×) | 58.1 tps | **106.0 tps** (1.82×) | 57.4 tps | **187.8 tps** (3.27×) |
 | **65K** (`ctx=96K`) | 1,557.6 ppts (42.07s) | 2,925.6 ppts (22.40s, 1.88×) | 36.6 tps | **97.2 tps** (2.66×) | 35.5 tps | **152.9 tps** (4.31×) |
 | **128K** (`ctx=128K`) | 964.7 ppts (132.68s) | 2,329.8 ppts (54.94s, 2.42×) | 24.6 tps | **84.7 tps** (3.44×) | 22.9 tps | **151.8 tps** (6.63×) |
 
-<sub>Upstream loads the DFlash 2 drafter (`dflash2.safetensors`) but gives no speedup on a 16 GB RX 9070 XT, so its DFlash 2 decode matches its plain decode. Optimized DFlash 2 prefill: 2,222.7 / 3,678.4 / 3,365.3 / 2,896.6 / 2,318.1 ppts at 512 / 4K / 32K / 65K / 128K (upstream: 1,558.5 / 2,259.9 / 1,894.9 / 1,541.8 / 929.0). `--parallel 4` at 512: 311.5 tps aggregate optimized.</sub>
+<sub>Upstream loads the DFlash 2 drafter (`dflash2.safetensors`) but gives no speedup on a 16 GB RX 9070 XT, so its DFlash 2 decode matches its plain decode. Optimized DFlash 2 prefill: 2,222.7 / 3,678.4 / 3,614.3 / 3,365.3 / 2,896.6 / 2,318.1 ppts at 512 / 4K / 16K / 32K / 65K / 128K (upstream: 1,558.5 / 2,259.9 / 2,131.7 / 1,894.9 / 1,541.8 / 929.0). `--parallel 4` at 512: 311.5 tps aggregate optimized.</sub>
 
 **Verification gates (`8f684a77b`):** `--selfcheck` PASS · `ref32` Mean KLD `0.003165` (`96.77%` Top-1, `PPL 6.202`) · `ref512` KLD `0.000000` (`100%`) · `ref2048` KLD `0.000074` (`100%`) · `--spec-check 64` (`ref32`, `2K`) & `--spec-check 32` (`16K`) `identical`.
 
