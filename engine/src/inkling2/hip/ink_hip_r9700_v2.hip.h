@@ -7160,6 +7160,32 @@ __global__ void __launch_bounds__(128) k_r9700_sconv_qrkv_kvstore_fused(
 #endif
 }
 
+__device__ __forceinline__ float4 fp8x4_kv_to_f4(uint32_t w, float s) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), false);
+    const auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), true);
+    return make_float4(lo[0] * s, lo[1] * s, hi[0] * s, hi[1] * s);
+#else
+    float a, b, c, d;
+    strata::inkling2::hip::e4m3fn_x4_to_f32(w, s, a, b, c, d);
+    return make_float4(a, b, c, d);
+#endif
+}
+
+__device__ __forceinline__ void fp8x4_kv_to_h2(uint32_t w, float s, hv2& h01, hv2& h23) {
+    const float4 f = fp8x4_kv_to_f4(w, s);
+    h01 = hv2{static_cast<half_t>(f.x), static_cast<half_t>(f.y)};
+    h23 = hv2{static_cast<half_t>(f.z), static_cast<half_t>(f.w)};
+}
+
+__device__ __forceinline__ uint4 fp8x8_kv_to_u4(uint2 w, float s) {
+    hv2 h01, h23, h45, h67;
+    fp8x4_kv_to_h2(w.x, s, h01, h23);
+    fp8x4_kv_to_h2(w.y, s, h45, h67);
+    return make_uint4(__builtin_bit_cast(uint32_t, h01), __builtin_bit_cast(uint32_t, h23),
+                      __builtin_bit_cast(uint32_t, h45), __builtin_bit_cast(uint32_t, h67));
+}
+
 // GQA-3 / GQA-4 Shared-KV WMMA FlashAttention-2 Prefill (4*GQA waves = GQA heads x 4 M-tiles of 16!)
 // Loads K[64, 128] & V[64, 128] ONCE per KV head instead of GQA times!
 //   GQA=3 (24/8, SQ-20): Block=384 (12 waves), 48.0 KB LDS -> 2 WG/WGP = 24 waves/WGP, 96 KB LDS/WGP!
@@ -7287,6 +7313,14 @@ __global__ void __launch_bounds__(32 * 4 * GQA, 2) k_r9700_flash_gqa4_prefill_fu
     for (int kb = k_blk_start; kb <= q_max_pos; kb += BK) {
         // 3A. Cooperative N_THREADS load of K[64, 128] ONCE for all GQA heads!
         const bool all_in_chunk = (kb >= base_pos && k_chunk_f16 != nullptr);
+        const bool all_in_pool = FP8_KV && !all_in_chunk && (kb + BK <= base_pos || k_chunk_f16 == nullptr) &&
+                                 (swa_window <= 0 || (swa_ring & 63) == 0);
+        size_t page_tok0 = 0;
+        if (all_in_pool) {
+            const int ring_kb = (swa_window > 0) ? (kb % swa_ring) : kb;
+            const int phys = pt_row[ring_kb >> 6];
+            page_tok0 = static_cast<size_t>(phys) * 64u;
+        }
         if (all_in_chunk) {
             for (int idx = tid; idx < BK * (HD / 8); idx += N_THREADS) {
                 const int r = idx >> 4;
@@ -7296,6 +7330,21 @@ __global__ void __launch_bounds__(32 * 4 * GQA, 2) k_r9700_flash_gqa4_prefill_fu
                 if (kp <= q_max_pos) {
                     const size_t base = static_cast<size_t>(kp - base_pos) * elems + kv_off + c8 * 8;
                     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(k_chunk_f16 + base);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        } else if (all_in_pool) {
+            for (int idx = tid; idx < BK * (HD / 8); idx += N_THREADS) {
+                const int r = idx >> 4;
+                const int c8 = idx & 15;
+                const int kp = kb + r;
+                half_t* dst = &kv.sK[r * LDK + c8 * 8];
+                if (kp <= q_max_pos) {
+                    const size_t tok_base = page_tok0 + static_cast<size_t>(r);
+                    const float ks = k_scales ? k_scales[tok_base] : 1.0f;
+                    const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(k_pool) + tok_base * elems + kv_off + c8 * 8);
+                    *reinterpret_cast<uint4*>(dst) = fp8x8_kv_to_u4(kw, ks);
                 } else {
                     *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
                 }
@@ -7318,10 +7367,9 @@ __global__ void __launch_bounds__(32 * 4 * GQA, 2) k_r9700_flash_gqa4_prefill_fu
                         if constexpr (FP8_KV) {
                             const float ks = k_scales ? k_scales[tok_base] : 1.0f;
                             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
-                            dst[0] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks);
-                            dst[1] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks);
-                            dst[2] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks);
-                            dst[3] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
+                            hv2 h01, h23;
+                            fp8x4_kv_to_h2(kw, ks, h01, h23);
+                            *reinterpret_cast<uint2*>(dst) = make_uint2(__builtin_bit_cast(uint32_t, h01), __builtin_bit_cast(uint32_t, h23));
                         } else {
                             *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
                         }
@@ -7477,6 +7525,28 @@ __global__ void __launch_bounds__(32 * 4 * GQA, 2) k_r9700_flash_gqa4_prefill_fu
                     for (int j = 0; j < 8; ++j) kv.sVt[(d0 + j) * LDV + r] = static_cast<half_t>(0.0f);
                 }
             }
+        } else if (all_in_pool) {
+            for (int idx = tid; idx < BK * (HD / 8); idx += N_THREADS) {
+                const int r = idx >> 4;
+                const int c8 = idx & 15;
+                const int kp = kb + r;
+                const int d0 = c8 * 8;
+                if (kp <= q_max_pos) {
+                    const size_t tok_base = page_tok0 + static_cast<size_t>(r);
+                    const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+                    const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(v_pool) + tok_base * elems + kv_off + d0);
+                    hv2 v01, v23, v45, v67;
+                    fp8x4_kv_to_h2(vw.x, vs, v01, v23);
+                    fp8x4_kv_to_h2(vw.y, vs, v45, v67);
+                    kv.sVt[(d0 + 0) * LDV + r] = v01[0]; kv.sVt[(d0 + 1) * LDV + r] = v01[1];
+                    kv.sVt[(d0 + 2) * LDV + r] = v23[0]; kv.sVt[(d0 + 3) * LDV + r] = v23[1];
+                    kv.sVt[(d0 + 4) * LDV + r] = v45[0]; kv.sVt[(d0 + 5) * LDV + r] = v45[1];
+                    kv.sVt[(d0 + 6) * LDV + r] = v67[0]; kv.sVt[(d0 + 7) * LDV + r] = v67[1];
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) kv.sVt[(d0 + j) * LDV + r] = static_cast<half_t>(0.0f);
+                }
+            }
         } else {
             for (int idx = tid; idx < BK * (HD / 4); idx += N_THREADS) {
                 const int r = idx >> 5;
@@ -7499,10 +7569,10 @@ __global__ void __launch_bounds__(32 * 4 * GQA, 2) k_r9700_flash_gqa4_prefill_fu
                         if constexpr (FP8_KV) {
                             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
                             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-                            kv.sVt[(d0 + 0) * LDV + r] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs);
-                            kv.sVt[(d0 + 1) * LDV + r] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs);
-                            kv.sVt[(d0 + 2) * LDV + r] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs);
-                            kv.sVt[(d0 + 3) * LDV + r] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+                            hv2 v01, v23;
+                            fp8x4_kv_to_h2(vw, vs, v01, v23);
+                            kv.sVt[(d0 + 0) * LDV + r] = v01[0]; kv.sVt[(d0 + 1) * LDV + r] = v01[1];
+                            kv.sVt[(d0 + 2) * LDV + r] = v23[0]; kv.sVt[(d0 + 3) * LDV + r] = v23[1];
                         } else {
                             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
                             const hv2 v01 = __builtin_bit_cast(hv2, vw.x);
@@ -8045,11 +8115,7 @@ __global__ void __launch_bounds__(256, 2) k_r9700_flash_gqa4_splitkv_part(
         if constexpr (FP8_KV) {
             const float ks = k_scales ? k_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
-            kv = make_float4(
-                e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks,
-                e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks,
-                e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks,
-                e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
+            kv = fp8x4_kv_to_f4(kw, ks);
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const hv2 h0 = __builtin_bit_cast(hv2, kw.x);
@@ -8091,11 +8157,7 @@ __global__ void __launch_bounds__(256, 2) k_r9700_flash_gqa4_splitkv_part(
         if constexpr (FP8_KV) {
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            vv = make_float4(
-                e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs,
-                e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs,
-                e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs,
-                e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+            vv = fp8x4_kv_to_f4(vw, vs);
         } else {
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
             const hv2 h0 = __builtin_bit_cast(hv2, vw.x);
@@ -8734,14 +8796,8 @@ __global__ void __launch_bounds__(256, (MAX_L * GQA <= 9) ? 2 : 1) k_r9700_flash
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            kv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
-            vv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+            kv = fp8x4_kv_to_f4(kw, ks);
+            vv = fp8x4_kv_to_f4(vw, vs);
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -8941,14 +8997,8 @@ __global__ void __launch_bounds__(256, (MAX_L * GQA <= 9) ? 2 : 1) k_r9700_flash
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            kv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
-            vv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+            kv = fp8x4_kv_to_f4(kw, ks);
+            vv = fp8x4_kv_to_f4(vw, vs);
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -9375,11 +9425,7 @@ __global__ void __launch_bounds__(256, 2) k_r9700_flash_gqa4_1split(
         if constexpr (FP8_KV) {
             const float ks = k_scales ? k_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
-            kv = make_float4(
-                e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks,
-                e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks,
-                e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks,
-                e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
+            kv = fp8x4_kv_to_f4(kw, ks);
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const hv2 h0 = __builtin_bit_cast(hv2, kw.x);
@@ -9421,11 +9467,7 @@ __global__ void __launch_bounds__(256, 2) k_r9700_flash_gqa4_1split(
         if constexpr (FP8_KV) {
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            vv = make_float4(
-                e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs,
-                e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs,
-                e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs,
-                e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+            vv = fp8x4_kv_to_f4(vw, vs);
         } else {
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
             const hv2 h0 = __builtin_bit_cast(hv2, vw.x);
@@ -9562,14 +9604,8 @@ __global__ void __launch_bounds__(128, 4) k_r9700_flash_gqa4_1split_fast(
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            kv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
-            vv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+            kv = fp8x4_kv_to_f4(kw, ks);
+            vv = fp8x4_kv_to_f4(vw, vs);
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -10172,14 +10208,8 @@ __global__ void __launch_bounds__(256, 2) k_r9700_flash_gqa4_tree_shared_part(
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            kv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
-            vv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+            kv = fp8x4_kv_to_f4(kw, ks);
+            vv = fp8x4_kv_to_f4(vw, vs);
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -10412,7 +10442,8 @@ __global__ void __launch_bounds__(128, 2) k_r9700_flash_gqa4_wmma16_part(
     const int min_q_pos = IS_TREE ? tmeta->base_pos : u.run.qp[0];
     const int k_min = (swa_window > 0 && min_q_pos >= swa_window) ? (min_q_pos - swa_window + 1) : 0;
     const int n_pref = max(0, end_pos_excl - k_min);
-    const int chunk = (n_pref + n_splits - 1) / n_splits;
+    const int raw_chunk = (n_pref + n_splits - 1) / n_splits;
+    const int chunk = (swa_window <= 0) ? ((raw_chunk + 63) & ~63) : raw_chunk;
     const int k_start = k_min + sp * chunk;
     const int k_end = min(end_pos_excl, k_start + chunk);
 
@@ -10452,6 +10483,19 @@ __global__ void __launch_bounds__(128, 2) k_r9700_flash_gqa4_wmma16_part(
 
     // 2. Zero-Cross-Wave-Barrier 4-Wave Stride-64 Prefix KV Loop (each wave processes 16 keys in wave-private LDS!)
     for (int kb = k_start + wave * 16; kb < k_end; kb += 64) {
+        size_t page_tok0_u = 0;
+        float sc_lane = 1.0f;
+        if (swa_window <= 0) {
+            const int phys_u = pt_row[kb >> 6];
+            page_tok0_u = static_cast<size_t>(phys_u) * 64u + static_cast<size_t>(kb & 63);
+            if constexpr (FP8_KV) {
+                const int l16_sc = lane & 15;
+                if (kb + l16_sc < k_end) {
+                    sc_lane = (lane < 16) ? (k_scales ? k_scales[page_tok0_u + l16_sc] : 1.0f)
+                                          : (v_scales ? v_scales[page_tok0_u + l16_sc] : 1.0f);
+                }
+            }
+        }
 #pragma unroll
         for (int it = 0; it < 8; ++it) {
             const int idx = it * 32 + lane;
@@ -10460,21 +10504,19 @@ __global__ void __launch_bounds__(128, 2) k_r9700_flash_gqa4_wmma16_part(
             const int kp = kb + kr;
             half_t* kdst = &sK_w[kr * LDK + d0];
             if (kp < k_end) {
-                const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
-                const int phys = pt_row[ring_p >> 6];
-                const size_t tok_base = static_cast<size_t>(phys) * 64u + static_cast<size_t>(ring_p & 63);
+                size_t tok_base;
+                if (swa_window <= 0) {
+                    tok_base = page_tok0_u + static_cast<size_t>(kr);
+                } else {
+                    const int ring_p = kp % swa_ring;
+                    const int phys = pt_row[ring_p >> 6];
+                    tok_base = static_cast<size_t>(phys) * 64u + static_cast<size_t>(ring_p & 63);
+                }
                 const size_t base = tok_base * elems + kv_off + d0;
                 if constexpr (FP8_KV) {
-                    const float ks = k_scales ? k_scales[tok_base] : 1.0f;
+                    const float ks = (swa_window <= 0) ? __shfl(sc_lane, kr, 32) : (k_scales ? k_scales[tok_base] : 1.0f);
                     const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(k_pool) + base);
-                    kdst[0] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(kw.x & 0xFFu)) * ks);
-                    kdst[1] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.x >> 8) & 0xFFu)) * ks);
-                    kdst[2] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.x >> 16) & 0xFFu)) * ks);
-                    kdst[3] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.x >> 24) & 0xFFu)) * ks);
-                    kdst[4] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(kw.y & 0xFFu)) * ks);
-                    kdst[5] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.y >> 8) & 0xFFu)) * ks);
-                    kdst[6] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.y >> 16) & 0xFFu)) * ks);
-                    kdst[7] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.y >> 24) & 0xFFu)) * ks);
+                    *reinterpret_cast<uint4*>(kdst) = fp8x8_kv_to_u4(kw, ks);
                 } else {
                     *reinterpret_cast<uint4*>(kdst) = *reinterpret_cast<const uint4*>(static_cast<const half_t*>(k_pool) + base);
                 }
@@ -10549,21 +10591,29 @@ __global__ void __launch_bounds__(128, 2) k_r9700_flash_gqa4_wmma16_part(
             const int d0 = (idx & 15) * 8;
             const int kp = kb + kr;
             if (kp < k_end) {
-                const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
-                const int phys = pt_row[ring_p >> 6];
-                const size_t tok_base = static_cast<size_t>(phys) * 64u + static_cast<size_t>(ring_p & 63);
+                size_t tok_base;
+                if (swa_window <= 0) {
+                    tok_base = page_tok0_u + static_cast<size_t>(kr);
+                } else {
+                    const int ring_p = kp % swa_ring;
+                    const int phys = pt_row[ring_p >> 6];
+                    tok_base = static_cast<size_t>(phys) * 64u + static_cast<size_t>(ring_p & 63);
+                }
                 const size_t base = tok_base * elems + kv_off + d0;
                 if constexpr (FP8_KV) {
-                    const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+                    const float vs = (swa_window <= 0) ? __shfl(sc_lane, 16 + kr, 32) : (v_scales ? v_scales[tok_base] : 1.0f);
                     const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(v_pool) + base);
-                    sVt_w[(d0 + 0) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(vw.x & 0xFFu)) * vs);
-                    sVt_w[(d0 + 1) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.x >> 8) & 0xFFu)) * vs);
-                    sVt_w[(d0 + 2) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.x >> 16) & 0xFFu)) * vs);
-                    sVt_w[(d0 + 3) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.x >> 24) & 0xFFu)) * vs);
-                    sVt_w[(d0 + 4) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(vw.y & 0xFFu)) * vs);
-                    sVt_w[(d0 + 5) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.y >> 8) & 0xFFu)) * vs);
-                    sVt_w[(d0 + 6) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.y >> 16) & 0xFFu)) * vs);
-                    sVt_w[(d0 + 7) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.y >> 24) & 0xFFu)) * vs);
+                    hv2 v01, v23, v45, v67;
+                    fp8x4_kv_to_h2(vw.x, vs, v01, v23);
+                    fp8x4_kv_to_h2(vw.y, vs, v45, v67);
+                    sVt_w[(d0 + 0) * LDV + kr] = v01[0];
+                    sVt_w[(d0 + 1) * LDV + kr] = v01[1];
+                    sVt_w[(d0 + 2) * LDV + kr] = v23[0];
+                    sVt_w[(d0 + 3) * LDV + kr] = v23[1];
+                    sVt_w[(d0 + 4) * LDV + kr] = v45[0];
+                    sVt_w[(d0 + 5) * LDV + kr] = v45[1];
+                    sVt_w[(d0 + 6) * LDV + kr] = v67[0];
+                    sVt_w[(d0 + 7) * LDV + kr] = v67[1];
                 } else {
                     const uint4 vw = *reinterpret_cast<const uint4*>(static_cast<const half_t*>(v_pool) + base);
                     const hv2 v01 = __builtin_bit_cast(hv2, vw.x);
@@ -10970,14 +11020,8 @@ __global__ void __launch_bounds__(256, 2) k_r9700_flash_gqa4_tree_part(
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            kv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks,
-                             e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
-            vv = make_float4(e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs,
-                             e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+            kv = fp8x4_kv_to_f4(kw, ks);
+            vv = fp8x4_kv_to_f4(vw, vs);
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
