@@ -1,3 +1,72 @@
+# Strata-9070XT (`gfx1201-9070xt-qwen4`) — Qwen4-35B-A3B-Compact on AMD Radeon RX 9070 XT
+
+An optimization branch of [Strata](https://github.com/Niko1221/Strata) (`main` @ `209be8e61`, `v0.2.28` / `strata-q4-lite` `0.1.75.2`, MIT License) tuned for **`Qwen4-35B-A3B-Compact.strata` + MTP + PLE** on the **16 GB AMD Radeon RX 9070 XT** (`gfx1201` / RDNA 4, Windows WDDM) up to **128K context**.
+
+> **Inkling-2-Mini branch:** [`gfx1201-9070xt`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/gfx1201-9070xt) · **Full diff vs upstream `main`:** [compare `main...gfx1201-9070xt-qwen4`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/main...gfx1201-9070xt-qwen4)
+
+## What Changed for 16 GB `gfx1201` (Windows WDDM)
+
+1. **Zero-Config RX 9070 XT WDDM Profile (`q4_main.cpp`, `q4_model.cu`):**
+   - Auto-detects discrete Windows `gfx12` (`<= 20 GiB`, overridable via `STRATA_Q4_RX9070_WDDM=0|1`) and enables `STRATA_Q4_GRAPH=1` + `STRATA_Q4_ONE_STREAM=1` across both `--serve` and CLI generation runs (almost doubling baseline `512`–`32K` decode).
+   - Replaces stock `640` / `1536 MiB` reserves with WDDM-safe headroom floors (`1800 / 2600 / 3000 / 4800 MiB` for `<=32K / 64K / 96K / >96K`) and disables the `1.44 GiB` duplicate packed `S8_K` copies (`STRATA_Q4_PACK_MODE=0` default, with `1` = `0.34 GiB` hyper-connection-only option), eliminating Windows WDDM Dedicated-to-Shared PCIe spillover (`-54%` un-graphed `32K` decode time) while keeping **100% of experts (`10,240/10,240`) in VRAM** through 96K context.
+2. **Native RDNA4 INT8 & FP8-KV WMMA Prompt Attention (`q4_main.cpp`, `qsa_prompt_attn.cu`):**
+   - Defaults `STRATA_HIP_WMMA=auto` + `STRATA_HIP_WMMA_MIN_Q=1024` so all `1024`-token prefill chunks use RDNA4 matrix cores while short prompts (`<1024`) and small MTP verify windows (`n_q=2..16`) use the exact FP32 summation path for deterministic greedy parity.
+   - Adds native `bool FP8_KV` support + 1-cycle RDNA4 `__builtin_amdgcn_cvt_pk_f32_fp8` decoding inside `prompt_attn_wmma_body` (`STRATA_HIP_WMMA_FP8=1` default), giving `--kv fp8` the same **1.34×** (`-25.4%`) matrix-core prefill speedup previously restricted to `--kv int8`.
+3. **Windows Clang 22 HIP Build & Tight MoE Grid Fixes (`q4_elastic.cu`, `q4_moe.cu`):**
+   - Fixes the Windows Clang 22 + MSVC 14.50 duplicate `std::min<int64_t>` ABI mangling symbol in `q4_elastic.cu` and bounds grouped MoE `max_tiles` by pair count `P` in `q4_moe.cu`.
+
+## Measured Benchmarks (`Qwen4-35B-A3B-Compact.strata`, RX 9070 XT 16 GB, Windows WDDM)
+
+Measured with zero manual `STRATA_Q4_*` overrides (`--spec 2 --gen 64`; **Baseline** = upstream `209be8e61` with `GRAPH=1`, `ONE_STREAM=1`, `--kv int8`, stock `1.44 GiB` packed S8 & reserve). All Plain vs MTP `K=2` runs verify **100% `IDENTICAL`** greedy tokens (`prompts_parity.txt`: `3/3 IDENTICAL`, `106.59`–`106.86` plain / `137.46`–`138.05 tok/s` MTP).
+
+| Context | KV Format | Baseline Prefill | Optimized Prefill | Baseline Plain / MTP | Optimized Plain / MTP | Verify / Round |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **512** (`ctx=32K`) | `int8` | 0.44 s | **0.36 s** | 87.2 / 118.8 tps | **96.6 / 135.4 tps** | 16.6 ms |
+| **32K** (`ctx=64K`) | `int8` | 23.90 s | **10.20 s** (2.34×) | 52.5 / 70.2 tps | **102.4 / 160.9 tps** (2.29×) | 17.0 ms |
+| **32K** (`ctx=64K`) | `fp8` | — | **10.25 s** | — | **102.2 / 159.7 tps** | 17.1 ms |
+| **65K** (`ctx=96K`) | `int8` | 46.29 s | **21.38 s** (2.17×) | 38.5 / 79.7 tps | **97.6 / 150.3 tps** (1.89×) | 17.5 ms |
+| **65K** (`ctx=96K`) | `fp8` | — | **21.34 s** | — | **98.7 / 138.8 tps** | 17.5 ms |
+| **128K** (`ctx=131K`) | `int8` | 124.98 s | **50.44 s** (2.48×) | 35.0 / 72.7 tps | **65.7 / 103.1 tps** (1.42×) | 24.2 ms |
+| **128K** (`ctx=131K`) | `fp8` | — | **50.87 s** (2.46×) | — | **65.4 / 111.2 tps** (1.53×) | 24.4 ms |
+
+<sub>Native `--kv fp8` RDNA4 WMMA (`STRATA_HIP_WMMA_FP8=1` vs `0`) cuts FP8-KV prefill from `13.76 → 10.25 s` (32K), `28.58 → 21.34 s` (65K), and `68.15 → 50.87 s` (128K; spec prefill `107.59 → 76.13 s`). Sampled MTP (`--temp 0.7 --top-p 0.9` at 512) sustains `129.4 tps` (`verify 17.4 ms/round`).</sub>
+
+## Building & Running `strata-q4-lite` on Windows HIP
+
+```powershell
+# Configure & build gfx1201-only (pass -DHIP_PLATFORM=amd on Windows TheRock HIP)
+cmake -S engine/src/q4lite -B build-q4lite-hip-win -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DCMAKE_C_COMPILER="<rocm>\lib\llvm\bin\clang.exe" `
+  -DCMAKE_CXX_COMPILER="<rocm>\lib\llvm\bin\clang++.exe" `
+  -DCMAKE_HIP_COMPILER="<rocm>\lib\llvm\bin\clang++.exe" `
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF `
+  -DHIP_PLATFORM=amd -DSTRATA_HIP_ARCHS=gfx1201 -DCMAKE_HIP_ARCHITECTURES=gfx1201 `
+  -DCMAKE_EXE_LINKER_FLAGS="<rocm>\lib\llvm\lib\clang\22\lib\windows\clang_rt.builtins-x86_64.lib"
+cmake --build build-q4lite-hip-win --target strata-q4-lite
+```
+
+```powershell
+# Set HIP_VISIBLE_DEVICES="1" if an iGPU occupies ordinal 0; rx9070-wddm profile auto-activates
+$env:HIP_VISIBLE_DEVICES = "1"
+.\build-q4lite-hip-win\strata-q4-lite.exe `
+  --model path\to\Qwen4-35B-A3B-Compact.strata `
+  --ple-gguf path\to\Qwen4-35B-A3B-PLE-Q4.gguf `
+  --mtp path\to\Qwen4-35B-A3B-MTP.strata --spec 2 `
+  --kv fp8 --max-ctx 65536 --device 0 --prompts prompts.txt --gen 64
+```
+
+### Runtime Overrides (`rx9070-wddm`)
+
+| Env Var | Auto Default (RX 9070 XT) | Purpose |
+| --- | --- | --- |
+| `STRATA_Q4_RX9070_WDDM` | `1` (discrete `gfx12` `<= 20 GiB` on Windows) | Master toggle for WDDM defaults (`=0` reverts to upstream) |
+| `STRATA_Q4_PACK_MODE` | `0` | `0` off (0.00 GiB), `1` HC-only (0.34 GiB), `2` full (1.44 GiB) |
+| `STRATA_HIP_WMMA` / `STRATA_HIP_WMMA_MIN_Q` | `auto` / `1024` | RDNA4 matrix-core prefill threshold (`n_q >= MIN_Q`) |
+| `STRATA_HIP_WMMA_FP8` | `1` | Native `cvt_pk_f32_fp8` FP8-KV support inside WMMA prompt attention |
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
