@@ -270,18 +270,30 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 }
 
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
-    if (const char* np = std::getenv("STRATA_Q4_NO_PACKED")) if (np[0] == '1') return true;   // test switch: no packed copies (the file-form kernels run)
+    const char* pm = std::getenv("STRATA_Q4_PACK_MODE");
+    const char* np = std::getenv("STRATA_Q4_NO_PACKED");
+    const char* np2 = std::getenv("STRATA_Q4_NO_PACK");
+    if ((np && np[0] == '1') || (np2 && np2[0] == '1') || (pm && pm[0] == '0')) return true;   // test switch: no packed copies (the file-form kernels run)
+    const bool hc_only = pm && pm[0] == '1';
     std::vector<DevMat*> mats;
     auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
-    add(head);
-    add(mixer.down); add(mixer.up);
-    for (Layer& L : layers) {
-        add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
-        add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
-        add(L.gdn.out);
-        add(L.attn.q); add(L.attn.k); add(L.attn.v); add(L.attn.o); add(L.attn.ix_qk);
-        add(L.moe.sh_down);
-        add(L.ple.key); add(L.ple.value);
+    if (hc_only) {
+        add(mixer.down); add(mixer.up);
+        for (Layer& L : layers) {
+            add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
+            add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
+        }
+    } else {
+        add(head);
+        add(mixer.down); add(mixer.up);
+        for (Layer& L : layers) {
+            add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
+            add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
+            add(L.gdn.out);
+            add(L.attn.q); add(L.attn.k); add(L.attn.v); add(L.attn.o); add(L.attn.ix_qk);
+            add(L.moe.sh_down);
+            add(L.ple.key); add(L.ple.value);
+        }
     }
     uint64_t need = 0;
     for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;

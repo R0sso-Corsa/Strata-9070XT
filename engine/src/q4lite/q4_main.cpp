@@ -87,6 +87,7 @@ struct Opts {
     double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts (default: what is left on the card minus the reserve)
     double expert_frac = -1.0;          // --expert-frac F: measurement, F of the expert bytes in VRAM
     uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
+    bool vram_reserve_set = false;      // --vram-reserve / --vram-reserve-mib explicitly passed by user
     int parallel = 1;                   // --parallel N (--batch / --slots): batch slots
     bool par_test = false;
     int embed_host = -1;                // --embed-host on|off|auto
@@ -152,7 +153,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--eos") o.eos_csv = next();
         else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
-        else if (a == "--vram-reserve" || a == "--vram-reserve-mib") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
+        else if (a == "--vram-reserve" || a == "--vram-reserve-mib") { o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next())); o.vram_reserve_set = true; }
         else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
         else if (a == "--expert-order") o.expert_order = next();
         else if (a == "--elastic") { const std::string v = next(); o.elastic = (v == "on" || v == "1") ? 1 : (v == "kv" ? 2 : (v == "off" || v == "0") ? 0 : -1); }
@@ -264,6 +265,31 @@ int encode_image_mode(const Opts& o) {
     std::printf("encoded %s: %d x %d tokens (%d), %.0f ms (%s; first call includes the weight upload)\n", o.encode_image.c_str(), gw, gh, gh * gw, ms, v.backend().c_str());
     return 0;
 }
+#if defined(STRATA_USE_HIP)
+void set_env_if_unset(const char* name, const char* val) {
+    if (const char* cur = std::getenv(name); cur && cur[0] != '\0') return;
+#ifdef _WIN32
+    _putenv_s(name, val);
+#else
+    setenv(name, val, 0);
+#endif
+}
+
+void detect_gfx12_rx9070_wddm(int dev, bool& is_gfx12, bool& is_rx9070_wddm) {
+    is_gfx12 = false;
+    is_rx9070_wddm = false;
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return; }
+    is_gfx12 = std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
+    if (const char* ov = std::getenv("STRATA_Q4_RX9070_WDDM"); ov && ov[0] != '\0') {
+        is_rx9070_wddm = ov[0] != '0';
+        return;
+    }
+#ifdef _WIN32
+    is_rx9070_wddm = is_gfx12 && !prop.integrated && prop.totalGlobalMem <= (20ull << 30);
+#endif
+}
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -284,17 +310,23 @@ int main(int argc, char** argv) {
     // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
 #if defined(STRATA_USE_HIP)
-    // HIP: the serve loop's speculative rounds (SpecDecoder) run on the verify-window GRAPHS, which are off by default on HIP (plain decode is faster without them while the shared expert forks a
-    // second stream).  Without them window_ok() is false and every request decodes plain although the drafter is loaded (#7882: spec=mtp in INFO, no speed-up, no drafts).  With the drafter on, run
-    // the graphs on one stream (the two-stream fork/join breaks hipGraph, 46 vs 129 tok/s greedy MTP on the R9700; one stream + graphs = plain decode speed).  An explicit setting wins.
+    bool is_gfx12 = false, is_rx9070_wddm = false;
+    detect_gfx12_rx9070_wddm(o.device, is_gfx12, is_rx9070_wddm);
+    if (is_gfx12 && o.loop_passes < 2 && o.loop_file.empty()) {
+        // RDNA4 (gfx12): HIP graphs + one-stream decode/verify lift Qwen4 decode ~2x in both serve and CLI runs.
+        set_env_if_unset("STRATA_Q4_GRAPH", "1");
+        set_env_if_unset("STRATA_Q4_ONE_STREAM", "1");
+    }
+    if (is_rx9070_wddm) {
+        // RX 9070 XT 16 GB Windows WDDM: enable RDNA4 WMMA prompt attention for prefill chunks (>= 1024 tokens, keeping short prompts and verify windows on exact FP32) and avoid 1.44 GiB duplicate packed S8 spill by default.
+        set_env_if_unset("STRATA_HIP_WMMA", "auto");
+        set_env_if_unset("STRATA_HIP_WMMA_MIN_Q", "1024");
+        set_env_if_unset("STRATA_Q4_PACK_MODE", "0");
+    }
+    // Non-gfx12 HIP GPUs: keep the serve+MTP verify-window graph auto-enable while leaving plain CLI decode unchanged.
     if (o.serve && !o.mtp.empty() && o.spec > 0) {
-#ifdef _WIN32
-        if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
-        if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
-#else
-        setenv("STRATA_Q4_GRAPH", "1", 0);
-        setenv("STRATA_Q4_ONE_STREAM", "1", 0);
-#endif
+        set_env_if_unset("STRATA_Q4_GRAPH", "1");
+        set_env_if_unset("STRATA_Q4_ONE_STREAM", "1");
     }
 #endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
@@ -360,6 +392,12 @@ int main(int argc, char** argv) {
         if (plan_m.drop_mtp) o.mtp.clear();
         else o.vram_reserve_mb = plan_m.reserve_mib;
     }
+#if defined(STRATA_USE_HIP)
+    if (is_rx9070_wddm && !o.vram_reserve_set) {
+        const uint64_t wddm_floor = o.max_ctx > 98304 ? 4800 : (o.max_ctx > 65536 ? 3000 : (o.max_ctx > 32768 ? 2600 : 1800));
+        if (o.vram_reserve_mb < wddm_floor) o.vram_reserve_mb = wddm_floor;
+    }
+#endif
     // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.
     Q4Vision vision;
     bool vision_on = false;
@@ -385,6 +423,18 @@ int main(int argc, char** argv) {
         std::printf("prefill chunk limit: %d tokens (--max-tokens above it is clamped; attention kernel limit)\n", kMaxChunk);
         return dok ? 0 : 1;
     }
+#if defined(STRATA_USE_HIP)
+    if (is_rx9070_wddm) {
+        const char* wmma_env = std::getenv("STRATA_HIP_WMMA");
+        const char* pack_env = std::getenv("STRATA_Q4_PACK_MODE");
+        std::printf("q4lite: rx9070-wddm profile active (graph=%s, one_stream=%s, wmma=%s, pack_mode=%s, vram_reserve=%llu MiB)\n",
+                    std::getenv("STRATA_Q4_GRAPH") ? std::getenv("STRATA_Q4_GRAPH") : "0",
+                    std::getenv("STRATA_Q4_ONE_STREAM") ? std::getenv("STRATA_Q4_ONE_STREAM") : "0",
+                    wmma_env ? wmma_env : "0",
+                    pack_env ? pack_env : "2",
+                    static_cast<unsigned long long>(o.vram_reserve_mb));
+    }
+#endif
 
     // ---- staged load: the trunk, then the engine's own buffers (KV, state, scratch), then the experts into what is left of the card (the hottest ones in a VRAM pool,
     // the rest in pinned host memory read in place by the kernels), then the packed S8 copies if everything still fits (q4_tier.hpp)
