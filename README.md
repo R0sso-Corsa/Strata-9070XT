@@ -2,7 +2,7 @@
 
 An optimization branch of [Strata](https://github.com/Niko1221/Strata) (`main` @ `03bb4f48b`, MIT License) built for **`strata-inkling`** running `Inkling-2-Mini-SQ-10.strata` on the **16 GB AMD Radeon RX 9070 XT** (`gfx1201`, 640 GB/s GDDR6, Windows WDDM) up to full **128K context** with **DFlash 2** speculative decoding.
 
-> **Qwen4-35B-A3B branch:** [`qwen4`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/qwen4) · **Full Benchmarks:** [Google Sheet (Qwen4 Phases 1–6 & Inkling Steps 1–12f)](https://docs.google.com/spreadsheets/d/1Kzw05W9CVT5hSkCHCZUhle--FZLwwCRsfWuQuAlkYhE/edit) · **Full diff vs upstream `main`:** [compare `main...inkling`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/main...inkling)
+> **Qwen4-35B-A3B branch:** [`qwen4`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/qwen4) · **Full Benchmarks:** [Google Sheet (Qwen4 Phases 1–6 & Inkling Steps 1–12f)](https://docs.google.com/spreadsheets/d/1Kzw05W9CVT5hSkCHCZUhle--FZLwwCRsfWuQuAlkYhE/edit) · **Full diff vs upstream base:** [compare `03bb4f48b...inkling`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/03bb4f48b...inkling)
 
 ## Available Versions & How to Get Them
 
@@ -12,7 +12,6 @@ This repository keeps separate optimized branches per model family so each build
 | --- | --- | --- | --- |
 | **`inkling`** *(default)* | **`Inkling-2-Mini-SQ-10`** (`strata-inkling`) | `03bb4f48b` | WDDM residency, zero-LDS `sdot4` MoE across 24/24 layers, native FP8 WMMA global prefill & decode attention, DFlash 2 up to 128K (`118.1` plain / `198.2` DF2 tok/s) |
 | **[`qwen4`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/qwen4)** | **`Qwen4-35B-A3B-Compact`** (`strata-q4-lite`) | `209be8e61` | Zero-config RX 9070 XT WDDM profile, native INT8 & FP8-KV WMMA prefill, RDNA4 `Q8_1` `sdot4` decode & verify, Q4 `lm_head` screen + pinned host `S8_K` rescore (`107.2` plain / `185.1` MTP tok/s, 100% experts in VRAM at 128K) |
-| **[`main`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/main)** | Upstream baseline | `03bb4f48b` | Unmodified upstream Strata snapshot |
 
 ```powershell
 # Fresh clone — Inkling 2 Mini (default branch)
@@ -25,7 +24,6 @@ git clone -b qwen4 https://github.com/R0sso-Corsa/Strata-9070XT.git Strata-qwen4
 git fetch origin
 git checkout qwen4      # switch to Qwen4 build
 git checkout inkling    # switch back to Inkling 2 Mini build
-git checkout main       # switch to unmodified upstream base
 ```
 
 *(Experimental intermediate branches are kept in a separate private repository.)*
