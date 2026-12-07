@@ -4,13 +4,34 @@ An optimization branch of [Strata](https://github.com/Niko1221/Strata) (`main` @
 
 > **Inkling-2-Mini (default branch):** [`inkling`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/inkling) · **Full Benchmarks:** [Google Sheet (Qwen4 Phases 1–6 & Inkling Steps 1–12f)](https://docs.google.com/spreadsheets/d/1Kzw05W9CVT5hSkCHCZUhle--FZLwwCRsfWuQuAlkYhE/edit) · **Diff vs upstream base:** [compare `209be8e61...qwen4`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/209be8e61...qwen4)
 
+## One-Click Auto-Patcher (Windows)
+
+Already have **Strata Desktop / Terminal (`v0.2.28`)** installed? Run the PowerShell patcher to choose which model engine to optimize (**Inkling 2 Mini**, **Qwen4-35B-A3B**, or **Both**):
+
+```powershell
+# Interactive menu (choose Inkling 2 Mini, Qwen4-35B-A3B, Both, Status, or Uninstall)
+irm https://github.com/R0sso-Corsa/Strata-9070XT/releases/latest/download/Patch-Strata9070XT.ps1 | iex
+```
+
+Or download `Patch-Strata9070XT.ps1` + `Install-Strata9070XT.cmd` from [Releases](https://github.com/R0sso-Corsa/Strata-9070XT/releases/latest) (or [`patcher/`](patcher/)) and double-click `Install-Strata9070XT.cmd`, or automate via flags:
+
+```powershell
+.\patcher\Patch-Strata9070XT.ps1 -Model Qwen4       # Qwen4-35B-A3B only
+.\patcher\Patch-Strata9070XT.ps1 -Model Inkling     # Inkling 2 Mini only
+.\patcher\Patch-Strata9070XT.ps1 -Model Both        # Both engines
+.\patcher\Patch-Strata9070XT.ps1 -Status            # Check active patched/official packages
+.\patcher\Patch-Strata9070XT.ps1 -Uninstall         # Restore untouched official signed Strata engines
+```
+
+<sub>The patcher creates a `-local` sibling engine package with verified SHA-256 hashes and pins it in `shapes\<shape>\.updates\state.json`, leaving your official signed Strata packages intact for instant rollback. Both engines auto-enable RX 9070 XT optimizations when launched from Strata Desktop (no manual environment variables needed).</sub>
+
 ## Available Versions & How to Get Them
 
-This repository keeps separate optimized branches per model family so each build stays aligned with the upstream Strata snapshot where its engine (`strata-inkling` vs `strata-q4-lite`) was developed:
+This repository keeps separate optimized branches per model family:
 
 | Branch | Model / Engine | Upstream Base | Highlights |
 | --- | --- | --- | --- |
-| **[`inkling`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/inkling)** *(default)* | **`Inkling-2-Mini-SQ-10`** (`strata-inkling`) | `03bb4f48b` | WDDM residency, zero-LDS `sdot4` MoE across 24/24 layers, native FP8 WMMA global prefill & decode attention, DFlash 2 up to 128K (`118.1` plain / `198.2` DF2 tok/s) |
+| **[`inkling`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/inkling)** *(default)* | **`Inkling-2-Mini-SQ-10`** (`strata-inkling`) | `209be8e61` (`v0.2.28`) | WDDM residency, zero-LDS `sdot4` MoE across 24/24 layers, native FP8 WMMA global prefill & decode attention, DFlash 2 up to 128K (`118.1` plain / `198.2` DF2 tok/s) |
 | **`qwen4`** *(this branch)* | **`Qwen4-35B-A3B-Compact`** (`strata-q4-lite`) | `209be8e61` | Zero-config RX 9070 XT WDDM profile, native INT8 & FP8-KV WMMA prefill, RDNA4 `Q8_1` `sdot4` decode & verify, Q4 `lm_head` screen + pinned host `S8_K` rescore (`107.2` plain / `185.1` MTP tok/s, 100% experts in VRAM at 128K) |
 
 ```powershell
