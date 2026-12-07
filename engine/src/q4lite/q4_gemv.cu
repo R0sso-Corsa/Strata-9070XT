@@ -5,6 +5,7 @@
 // partial sums combined in a fixed order through shared memory) and the loop is unrolled far enough to keep all loads of a warp in flight; NT tokens share the weight
 // reads (speculative verify windows).  The result differs from gemv_s8p1 only by the float summation order (rounding level, deterministic).
 #include "q4_gemv.hpp"
+#include "ling32_dev.cuh"
 
 #include <cuda_fp16.h>
 
@@ -239,6 +240,147 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
     }
 }
 
+template <int WPR, int UNR, int NT>
+__global__ void __launch_bounds__(128) k_s8f_split_q8(const uint8_t* __restrict__ W, int rows, int K, const strata::ling32::gpu::Q8Blk* __restrict__ xq, float* __restrict__ out, int out_stride) {
+    using Q8Blk = strata::ling32::gpu::Q8Blk;
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int row = blockIdx.x * RPB + row_in_block;
+    const int nsb = K >> 8;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (row < rows) {
+        const int g = lane >> 3, in_g = (lane & 7) * 8, idx0 = g * 64 + in_g;
+        const uint8_t* wr = W + static_cast<size_t>(row) * nsb * 262;
+#pragma unroll UNR
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
+            const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(sbp[0] | (sbp[1] << 8))));
+            const float eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+            const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
+            const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
+            uint32_t ww[2];
+            if (a & 2) {
+                const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+                ww[0] = __funnelshift_r(w0, w1, 16);
+                ww[1] = __funnelshift_r(w1, w2, 16);
+            } else {
+                ww[0] = wp[0];
+                ww[1] = wp[1];
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const Q8Blk& xb = xq[static_cast<size_t>(t) * (K >> 6) + sb * 4 + g];
+                const int x0 = *reinterpret_cast<const int*>(xb.qs + in_g);
+                const int x1 = *reinterpret_cast<const int*>(xb.qs + in_g + 4);
+                int isum = __dp4a(static_cast<int>(ww[0]), x0, 0);
+                isum = __dp4a(static_cast<int>(ww[1]), x1, isum);
+                acc[t] = fmaf(eff * xb.d, static_cast<float>(isum), acc[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    if (WPR == 1) {
+        if (lane == 0 && row < rows)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + row] = acc[t];
+    } else {
+        __shared__ float part_sum[4][NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (lane == 0) part_sum[warp][t] = acc[t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float r = part_sum[warp][t];
+#pragma unroll
+                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
+                out[static_cast<size_t>(t) * out_stride + row] = r;
+            }
+        }
+    }
+}
+
+template <int WPR, int UNR, int NT>
+__global__ void __launch_bounds__(128) k_s6f_split_q8(const uint8_t* __restrict__ W, int rows, int K, const strata::ling32::gpu::Q8Blk* __restrict__ xq, float* __restrict__ out, int out_stride) {
+    using Q8Blk = strata::ling32::gpu::Q8Blk;
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int row = blockIdx.x * RPB + row_in_block;
+    const int nsb = K >> 8;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (row < rows) {
+        const int g = lane >> 3, in_g = (lane & 7) * 8, idx0 = g * 64 + in_g;
+        const uint8_t* wr = W + static_cast<size_t>(row) * nsb * 198;
+#pragma unroll UNR
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const uint8_t* sbp = wr + static_cast<size_t>(sb) * 198;
+            const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(sbp[0] | (sbp[1] << 8))));
+            const float eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+            uint32_t ww[2];
+            strata::ling32::gpu::dev::load_w8<6>(sbp + 6, idx0, ww);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const Q8Blk& xb = xq[static_cast<size_t>(t) * (K >> 6) + sb * 4 + g];
+                const int x0 = *reinterpret_cast<const int*>(xb.qs + in_g);
+                const int x1 = *reinterpret_cast<const int*>(xb.qs + in_g + 4);
+                int isum = __dp4a(static_cast<int>(ww[0]), x0, 0);
+                isum = __dp4a(static_cast<int>(ww[1]), x1, isum);
+                acc[t] = fmaf(eff, fmaf(xb.d, static_cast<float>(isum), -(31.5f * 0.125f) * xb.s), acc[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    if (WPR == 1) {
+        if (lane == 0 && row < rows)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + row] = acc[t];
+    } else {
+        __shared__ float part_sum[4][NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (lane == 0) part_sum[warp][t] = acc[t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float r = part_sum[warp][t];
+#pragma unroll
+                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
+                out[static_cast<size_t>(t) * out_stride + row] = r;
+            }
+        }
+    }
+}
+
+template <int NT>
+void launch_s8f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, float* out, int out_stride, cudaStream_t s) {
+    const int nsb = K >> 8;
+    if (nsb >= 16) k_s8f_split_q8<4, 8, NT><<<rows, 128, 0, s>>>(W, rows, K, xq, out, out_stride);
+    else if (nsb >= 4) k_s8f_split_q8<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, xq, out, out_stride);
+    else k_s8f_split_q8<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, xq, out, out_stride);
+}
+
+template <int NT>
+void launch_s6f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, float* out, int out_stride, cudaStream_t s) {
+    const int nsb = K >> 8;
+    if (nsb >= 16) k_s6f_split_q8<4, 8, NT><<<rows, 128, 0, s>>>(W, rows, K, xq, out, out_stride);
+    else if (nsb >= 4) k_s6f_split_q8<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, xq, out, out_stride);
+    else k_s6f_split_q8<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, xq, out, out_stride);
+}
+
 template <int NT>
 void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
@@ -316,6 +458,24 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
         case 15: launch<15>(q, ep, rows, K, x, out, out_stride, N, s); break;
         case 16: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
         default: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
+    }
+}
+
+void gemv_s8f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s) {
+    switch (N) {
+        case 1: launch_s8f_q8<1>(W, rows, K, xq, out, out_stride, s); break;
+        case 2: launch_s8f_q8<2>(W, rows, K, xq, out, out_stride, s); break;
+        case 3: launch_s8f_q8<3>(W, rows, K, xq, out, out_stride, s); break;
+        default: launch_s8f_q8<4>(W, rows, K, xq, out, out_stride, s); break;
+    }
+}
+
+void gemv_s6f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s) {
+    switch (N) {
+        case 1: launch_s6f_q8<1>(W, rows, K, xq, out, out_stride, s); break;
+        case 2: launch_s6f_q8<2>(W, rows, K, xq, out, out_stride, s); break;
+        case 3: launch_s6f_q8<3>(W, rows, K, xq, out, out_stride, s); break;
+        default: launch_s6f_q8<4>(W, rows, K, xq, out, out_stride, s); break;
     }
 }
 

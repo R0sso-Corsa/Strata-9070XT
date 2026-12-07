@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "ling32_kernels.hpp"
+
 namespace strata::q4lite::gpu {
 
 // the fused read supports hc = 4, D = 2048, rank = 256, K = hc * D (Qwen4-35B-A3B) and 1..4 tokens
@@ -18,5 +20,9 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
 // one token, the same read over the FILE form of the three S8_K matrices (262-byte superblocks): cards without packed copies (STRATA_Q4_D_S8F=1); w_inj may be null (the final mixer)
 void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
                      float* x, cudaStream_t s);
+
+// 1..4 tokens, the same fused read over the FILE form of the three S8_K matrices using Q8_1 (Q8Blk) sdot4/__dp4a (Stage 5C)
+void hc_read_fused_fq8(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* hn,
+                       strata::ling32::gpu::Q8Blk* rot_q8, float* t, float* raw, float* x, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu

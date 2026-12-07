@@ -72,6 +72,23 @@ struct Layer {
 std::unordered_set<const uint8_t*>& s8f_skip();   // q4_model.cu
 // STRATA_Q4_D_S8F (default on, 0 = off): the decode GEMVs read the file form of the S8_K matrices (no packed copy needed; q4_gemv.cu gemv_s8f)
 inline bool d_s8f_on() { static const bool on = [] { const char* e = std::getenv("STRATA_Q4_D_S8F"); return !(e && e[0] == '0'); }(); return on; }   // default ON (STRATA_Q4_D_S8F=0 off): only matrices without a packed copy use it
+// STRATA_Q4_Q8_DENSE (or STRATA_Q4_DECODE_Q8): use 64-wide Q8_1 sdot4/__dp4a GEMVs for decode/verify batches N = 1..4 (Stage 5B)
+inline bool d_q8_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q4_Q8_DENSE");
+        if (!e || !e[0]) e = std::getenv("STRATA_Q4_DECODE_Q8");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+inline bool d_q8_head_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q4_Q8_HEAD");
+        if (e && e[0]) return e[0] == '1';
+        return d_q8_on();
+    }();
+    return on;
+}
 // STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
 inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
 inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
@@ -80,6 +97,11 @@ inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int o
     else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
     else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
+}
+inline void gemv_dense_q8(const DevMat& m, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s) {
+    if (N <= 4 && m.code == 8 && m.p && (m.cols & 255) == 0) gpu::gemv_s8f_q8(m.p, m.rows, m.cols, xq, N, out, out_stride, s);
+    else if (N <= 4 && m.code == 6 && m.p && (m.cols & 255) == 0) gpu::gemv_s6f_q8(m.p, m.rows, m.cols, xq, N, out, out_stride, s);
+    else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, xq, true, N, out, out_stride, false, s);
 }
 
 struct LoadOptions {

@@ -318,10 +318,12 @@ int main(int argc, char** argv) {
         set_env_if_unset("STRATA_Q4_ONE_STREAM", "1");
     }
     if (is_rx9070_wddm) {
-        // RX 9070 XT 16 GB Windows WDDM: enable RDNA4 WMMA prompt attention for prefill chunks (>= 1024 tokens, keeping short prompts and verify windows on exact FP32) and avoid 1.44 GiB duplicate packed S8 spill by default.
+        // RX 9070 XT 16 GB Windows WDDM: enable RDNA4 WMMA prompt attention for prefill chunks (>= 1024 tokens, keeping short prompts and verify windows on exact FP32),
+        // avoid 1.44 GiB duplicate packed S8 spill by default, and use RDNA4 Q8_1 sdot4 GEMV for decode/verify.
         set_env_if_unset("STRATA_HIP_WMMA", "auto");
         set_env_if_unset("STRATA_HIP_WMMA_MIN_Q", "1024");
         set_env_if_unset("STRATA_Q4_PACK_MODE", "0");
+        set_env_if_unset("STRATA_Q4_DECODE_Q8", "1");
     }
     // Non-gfx12 HIP GPUs: keep the serve+MTP verify-window graph auto-enable while leaving plain CLI decode unchanged.
     if (o.serve && !o.mtp.empty() && o.spec > 0) {
@@ -427,11 +429,13 @@ int main(int argc, char** argv) {
     if (is_rx9070_wddm) {
         const char* wmma_env = std::getenv("STRATA_HIP_WMMA");
         const char* pack_env = std::getenv("STRATA_Q4_PACK_MODE");
-        std::printf("q4lite: rx9070-wddm profile active (graph=%s, one_stream=%s, wmma=%s, pack_mode=%s, vram_reserve=%llu MiB)\n",
+        const char* q8_env = std::getenv("STRATA_Q4_DECODE_Q8");
+        std::printf("q4lite: rx9070-wddm profile active (graph=%s, one_stream=%s, wmma=%s, pack_mode=%s, decode_q8=%s, vram_reserve=%llu MiB)\n",
                     std::getenv("STRATA_Q4_GRAPH") ? std::getenv("STRATA_Q4_GRAPH") : "0",
                     std::getenv("STRATA_Q4_ONE_STREAM") ? std::getenv("STRATA_Q4_ONE_STREAM") : "0",
                     wmma_env ? wmma_env : "0",
                     pack_env ? pack_env : "2",
+                    q8_env ? q8_env : "0",
                     static_cast<unsigned long long>(o.vram_reserve_mb));
     }
 #endif

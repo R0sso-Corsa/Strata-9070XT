@@ -49,11 +49,16 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     ms.tc_mask = mask;
     return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
 }
-void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s) {
+void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, gpu::Q8Blk* d_xq8, float* d_gu, float* d_act, float* d_ye, cudaStream_t s) {
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
+    static const bool q8_moe = [] {
+        const char* e = std::getenv("STRATA_Q4_Q8_MOE");
+        if (!e || !e[0]) e = std::getenv("STRATA_Q4_DECODE_Q8");
+        return e && e[0] == '1';
+    }();
     if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
     } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
@@ -66,6 +71,11 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, m.d_slab_ptrs);
         gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
+    } else if (q8_moe && N <= 16 && d_xq8) {
+        gpu::quant_q8(d_xr, d_xq8, N, c.D, false, s);
+        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xq8, true, d_gu, s, m.d_slab_ptrs);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, true, s, m.d_slab_ptrs);
+        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, true, d_ye, s, m.d_slab_ptrs);
     } else {
         gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr, false, d_gu, s, m.d_slab_ptrs);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, m.d_slab_ptrs);
@@ -116,6 +126,7 @@ struct Q4Engine::Impl {
     int win_stateS[17] = {0}, win_stateCS[17] = {0};
     cudaGraphExec_t gwinS[17] = {nullptr}, gcomS[17] = {nullptr};
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
+    gpu::Q8Blk *xq8 = nullptr, *shq8 = nullptr;   // Q8_1 activations for decode / verify sdot4 GEMV (Stage 5)
     // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
     uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
     int* d_iota = nullptr;
@@ -237,7 +248,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.sh_a, M * c.I_shared, "sh_a", err) && dalloc(&I.sh_y, M * D, "sh_y", err) && dalloc(&I.sg, M, "sg", err) &&
               dalloc(&I.gu, M * c.top_k * 2 * c.I_moe, "gu", err) && dalloc(&I.act, M * c.top_k * c.I_moe, "act", err) && dalloc(&I.ye, M * c.top_k * D, "ye", err) &&
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(opt.logits_rows) * D, "xlast", err) &&
-              dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
+              dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err) &&
+              dalloc(&I.xq8, static_cast<size_t>(16) * (std::max({HD, static_cast<size_t>(c.val_dim()), static_cast<size_t>(c.q_dim()), static_cast<size_t>(c.ple_dim)}) / 64), "xq8", err) &&
+              dalloc(&I.shq8, static_cast<size_t>(16) * (static_cast<size_t>(c.I_shared) / 64), "shq8", err);
     if (!ok) return false;
     if (model.h_embed) {
         I.embrow_bytes = static_cast<size_t>(D / 256) * 262;
@@ -383,6 +396,8 @@ void Q4Engine::destroy() {
     if (I.d_iota) { cudaFree(I.d_iota); I.d_iota = nullptr; }
     if (I.h_embstage) { cudaFreeHost(I.h_embstage); I.h_embstage = nullptr; }
     if (I.d_argmax) { cudaFree(I.d_argmax); I.d_argmax = nullptr; }
+    if (I.xq8) { cudaFree(I.xq8); I.xq8 = nullptr; }
+    if (I.shq8) { cudaFree(I.shq8); I.shq8 = nullptr; }
     I.spec_open = false;
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
@@ -530,12 +545,24 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
     static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
-        if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
+        if (!no_fuse && d_q8_on() && N <= 4 && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
+            gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
+            gpu::hc_read_fused_fq8(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.xq8, I.t, I.raw, I.x, st);   // file-form S8_K + Q8_1 sdot4 (N=1..4)
+        } else if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
         } else if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
+        } else if (d_q8_on() && N <= 4) {
+            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
+            gpu::quant_q8(I.hn, I.xq8, N, HD, true, st);
+            gemv_dense_q8(hw.down, I.xq8, N, I.t, c.hc_rank, st);
+            gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
+            if (hw.inject.p) gemv_dense_q8(hw.inject, I.xq8, N, I.raw, c.hc, st);
+            gpu::quant_q8(I.t, I.xq8, N, c.hc_rank, true, st);
+            gemv_dense_q8(hw.up, I.xq8, N, I.u, HD, st);
+            gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
         } else {
             gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
             L::fwht128(I.hn, I.rot, N, HD, st);
@@ -566,8 +593,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
         if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
-        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
-        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        if (d_q8_on() && N <= 4) {
+            gpu::quant_q8(I.sh_a, I.shq8, N, c.I_shared, true, s2);
+            gemv_dense_q8(e.sh_down, I.shq8, N, I.sh_y, D, s2);
+        } else {
+            L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+            gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        }
         const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || I.win_mode);   // 5..16 rows only in a verify window (prompt chunks and batched steps keep their path)
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
@@ -580,7 +612,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
-        moe_routed(*m_, I.moe, I.win_mode ? 0 : opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
+        moe_routed(*m_, I.moe, I.win_mode ? 0 : opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.xq8, I.gu, I.act, I.ye, st);
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
         if (fuse_inject) gpu::moe_merge_inject(I.ye, I.rw, I.sh_y, I.sg, I.raw, c.top_k, D, c.hc, I.h, st);   // decode graph, one token: h += y * inject weights directly
@@ -594,8 +626,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
         } else if (n_logits > 0) {
             const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
-            L::fwht128(xl, I.xlast, n_logits, D, st);
-            gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+            if (d_q8_head_on() && n_logits <= 4) {
+                gpu::quant_q8(xl, I.xq8, n_logits, D, true, st);
+                gemv_dense_q8(m_->head, I.xq8, n_logits, I.lg, c.V, st);
+            } else {
+                L::fwht128(xl, I.xlast, n_logits, D, st);
+                gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+            }
         }
     };
     // PLE: host hash + SSD gather + upload (eager), then kernels
@@ -627,10 +664,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     auto f_ple = [&](int il, cudaStream_t st) {
         const Layer& Ly = m_->layers[il];
-        L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
-        gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
-        gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
-        gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
+        if (d_q8_on() && N <= 4) {
+            gpu::quant_q8(I.ple_emb, I.xq8, N, c.ple_dim, true, st);
+            gemv_dense_q8(Ly.ple.key, I.xq8, N, I.ple_key, HD, st);
+            gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
+            gemv_dense_q8(Ly.ple.value, I.xq8, N, I.ple_val, D, st);
+        } else {
+            L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
+            gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
+            gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
+            gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
+        }
         gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
         gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
         gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);

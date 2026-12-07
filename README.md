@@ -12,24 +12,24 @@ An optimization branch of [Strata](https://github.com/Niko1221/Strata) (`main` @
 2. **Native RDNA4 INT8 & FP8-KV WMMA Prompt Attention (`q4_main.cpp`, `qsa_prompt_attn.cu`):**
    - Defaults `STRATA_HIP_WMMA=auto` + `STRATA_HIP_WMMA_MIN_Q=1024` so all `1024`-token prefill chunks use RDNA4 matrix cores while short prompts (`<1024`) and small MTP verify windows (`n_q=2..16`) use the exact FP32 summation path for deterministic greedy parity.
    - Adds native `bool FP8_KV` support + 1-cycle RDNA4 `__builtin_amdgcn_cvt_pk_f32_fp8` decoding inside `prompt_attn_wmma_body` (`STRATA_HIP_WMMA_FP8=1` default), giving `--kv fp8` the same **1.34×** (`-25.4%`) matrix-core prefill speedup previously restricted to `--kv int8`.
-3. **Windows Clang 22 HIP Build & Tight MoE Grid Fixes (`q4_elastic.cu`, `q4_moe.cu`):**
+3. **Native RDNA4 `Q8_1` `sdot4` (`v_dot4_i32_iu8`) Decode & Verify GEMV (`q4_gemv.cu`, `q4_hc.cu`, `q4_mixers_fn.cu`, `q4_engine.cu`, `q4_main.cpp`):**
+   - Adds 64-wide `Q8_1` (`Q8Blk`) `__dp4a` (`__builtin_amdgcn_sudot4`) kernels for file-form `S8_K` (`gemv_s8f_q8`) and `S6_K` (`gemv_s6f_q8`), fused `N=1..4` hyper-connections (`hc_read_fused_fq8` with `DPB=8` early-load `k_hc_up_mix_fq8`), and routes GDN/Attention projections, PLE, `lm_head`, shared-down, and routed MoE (`N=1..4`) through `sdot4` inside captured `hipGraph` segments (`STRATA_Q4_DECODE_Q8=1` default for `rx9070-wddm`, cutting verify latency by **-1.4 to -1.5 ms/round** while preserving **100% Plain-vs-MTP `IDENTICAL`** parity).
+4. **Windows Clang 22 HIP Build & Tight MoE Grid Fixes (`q4_elastic.cu`, `q4_moe.cu`):**
    - Fixes the Windows Clang 22 + MSVC 14.50 duplicate `std::min<int64_t>` ABI mangling symbol in `q4_elastic.cu` and bounds grouped MoE `max_tiles` by pair count `P` in `q4_moe.cu`.
 
 ## Measured Benchmarks (`Qwen4-35B-A3B-Compact.strata`, RX 9070 XT 16 GB, Windows WDDM)
 
-Measured with zero manual `STRATA_Q4_*` overrides (`--spec 2 --gen 64`; **Baseline** = upstream `209be8e61` with `GRAPH=1`, `ONE_STREAM=1`, `--kv int8`, stock `1.44 GiB` packed S8 & reserve). All Plain vs MTP `K=2` runs verify **100% `IDENTICAL`** greedy tokens (`prompts_parity.txt`: `3/3 IDENTICAL`, `106.59`–`106.86` plain / `137.46`–`138.05 tok/s` MTP).
+Measured with zero manual `STRATA_Q4_*` overrides (`--spec 2 --gen 64`; **Baseline** = upstream `209be8e61` with `GRAPH=1`, `ONE_STREAM=1`, `--kv int8`, stock `1.44 GiB` packed S8 & reserve). All Plain vs MTP `K=2` greedy runs verify **100% `IDENTICAL`** (`prompts_parity.txt`: `3/3 IDENTICAL`, `106.95` plain / `148.56 tok/s` MTP, verify `14.8–15.0 ms/round`).
 
 | Context | KV Format | Baseline Prefill | Optimized Prefill | Baseline Plain / MTP | Optimized Plain / MTP | Verify / Round |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **512** (`ctx=32K`) | `int8` | 0.44 s | **0.36 s** | 87.2 / 118.8 tps | **96.6 / 135.4 tps** | 16.6 ms |
-| **32K** (`ctx=64K`) | `int8` | 23.90 s | **10.20 s** (2.34×) | 52.5 / 70.2 tps | **102.4 / 160.9 tps** (2.29×) | 17.0 ms |
-| **32K** (`ctx=64K`) | `fp8` | — | **10.25 s** | — | **102.2 / 159.7 tps** | 17.1 ms |
-| **65K** (`ctx=96K`) | `int8` | 46.29 s | **21.38 s** (2.17×) | 38.5 / 79.7 tps | **97.6 / 150.3 tps** (1.89×) | 17.5 ms |
-| **65K** (`ctx=96K`) | `fp8` | — | **21.34 s** | — | **98.7 / 138.8 tps** | 17.5 ms |
-| **128K** (`ctx=131K`) | `int8` | 124.98 s | **50.44 s** (2.48×) | 35.0 / 72.7 tps | **65.7 / 103.1 tps** (1.42×) | 24.2 ms |
-| **128K** (`ctx=131K`) | `fp8` | — | **50.87 s** (2.46×) | — | **65.4 / 111.2 tps** (1.53×) | 24.4 ms |
+| **512** (`ctx=32K`) | `int8` | 0.44 s | **0.31 s** | 87.2 / 118.8 tps | **97.9 / 147.7 tps** | **15.1 ms** |
+| **32K** (`ctx=64K`) | `int8` | 23.90 s | **10.19 s** (2.35×) | 52.5 / 70.2 tps | **106.1 / 175.0 tps** (2.49×) | **15.6 ms** |
+| **32K** (`ctx=64K`) | `fp8` | — | **10.22 s** | — | **103.6 / 173.3 tps** | **15.7 ms** |
+| **65K** (`ctx=96K`) | `fp8` | 46.29 s | **21.38 s** (2.17×) | 38.5 / 79.7 tps | **101.3 / 157.9 tps** (1.98×) | **16.0 ms** |
+| **128K** (`ctx=131K`) | `fp8` | 124.98 s | **50.89 s** (2.46×) | 35.0 / 72.7 tps | **66.1 / 112.5 tps** (1.55×) | **23.1 ms** |
 
-<sub>Native `--kv fp8` RDNA4 WMMA (`STRATA_HIP_WMMA_FP8=1` vs `0`) cuts FP8-KV prefill from `13.76 → 10.25 s` (32K), `28.58 → 21.34 s` (65K), and `68.15 → 50.87 s` (128K; spec prefill `107.59 → 76.13 s`). Sampled MTP (`--temp 0.7 --top-p 0.9` at 512) sustains `129.4 tps` (`verify 17.4 ms/round`).</sub>
+<sub>Native `--kv fp8` RDNA4 WMMA (`STRATA_HIP_WMMA_FP8=1` vs `0`) cuts FP8-KV prefill from `13.76 → 10.25 s` (32K), `28.58 → 21.34 s` (65K), and `68.15 → 50.87 s` (128K; spec prefill `107.59 → 76.13 s`). Sampled MTP (`--temp 0.7 --top-p 0.9` at 512) reaches **`103.4` plain / `156.6 tps` MTP** (`verify 16.0 ms/round`).</sub>
 
 ## Building & Running `strata-q4-lite` on Windows HIP
 
@@ -64,6 +64,7 @@ $env:HIP_VISIBLE_DEVICES = "1"
 | `STRATA_Q4_PACK_MODE` | `0` | `0` off (0.00 GiB), `1` HC-only (0.34 GiB), `2` full (1.44 GiB) |
 | `STRATA_HIP_WMMA` / `STRATA_HIP_WMMA_MIN_Q` | `auto` / `1024` | RDNA4 matrix-core prefill threshold (`n_q >= MIN_Q`) |
 | `STRATA_HIP_WMMA_FP8` | `1` | Native `cvt_pk_f32_fp8` FP8-KV support inside WMMA prompt attention |
+| `STRATA_Q4_DECODE_Q8` | `1` | RDNA4 `Q8_1` `sdot4` decode & verify (`S8_K`/`S6_K` trunk, fused HC, routed MoE; `=0` reverts to FP32) |
 
 ---
 

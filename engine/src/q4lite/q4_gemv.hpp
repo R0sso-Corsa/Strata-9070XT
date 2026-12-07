@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "ling32_kernels.hpp"
+
 namespace strata::q4lite::gpu {
 
 // out[t * out_stride + r] = sum_k W[r][k] * x[t * K + k] for a packed S8_K matrix (q int8 [rows][K], ep fp32 [rows][K / 64]); N = 1..16 tokens (a token reads its own float row; the arithmetic per token is the same for every N), K % 256 == 0.
@@ -12,5 +14,9 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
 
 // the same over the file form of an S8_K matrix (262-byte superblocks), bit-identical to gemv_s8_split of the packed copy; N = 1..4, K % 256 == 0
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+
+// Q8_1 (64-wide Q8Blk) sdot4/__dp4a GEMV over the file form of S8_K (262-byte superblocks) and S6_K (198-byte superblocks); N = 1..4, K % 256 == 0.
+void gemv_s8f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_s6f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu

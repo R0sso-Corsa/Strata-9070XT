@@ -7,6 +7,7 @@
 #include "q4_attn.hpp"
 #include "q4_gdn.hpp"
 #include "q4_mixers.hpp"
+#include "q4_moe.hpp"
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
 
@@ -65,8 +66,9 @@ public:
         size_t total = 0;
         auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
         const size_t M = (size_t) maxn_;
+        const size_t xq8_blocks = static_cast<size_t>(16) * (static_cast<size_t>(std::max({D_, c.val_dim(), c.q_dim()})) / 64);
         const size_t proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
-                            al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
+                            al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4) + al(xq8_blocks * sizeof(strata::ling32::gpu::Q8Blk));
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
         size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_));
         ke_ = opt.kv_elastic;
@@ -97,6 +99,7 @@ public:
         pj_ix_ = (float*) take((size_t) maxn_ * as_.ix_width() * 4);
         pj_o_ = (float*) take((size_t) maxn_ * c.q_dim() * 4);
         pj_r_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+        pj_xq8_ = (strata::ling32::gpu::Q8Blk*) take(xq8_blocks * sizeof(strata::ling32::gpu::Q8Blk));
         gdn_assign_scratch(take(gsc));
         if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
@@ -401,8 +404,14 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+        if (d_q8_on() && N <= 4) {
+            gpu::quant_q8(xr, pj_xq8_, N, D_, false, s);
+            gemv_dense_q8(W.qkv, pj_xq8_, N, pj_qkv_, c.conv_dim(), s);
+            gemv_dense_q8(W.z, pj_xq8_, N, pj_z_, c.val_dim(), s);
+        } else {
+            gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+            gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+        }
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
@@ -417,8 +426,13 @@ public:
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             pos_[il] = pos0 + N;
         }
-        L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
-        gemv_dense(W.out, pj_r_, N, y, D_, s);
+        if (d_q8_on() && N <= 4) {
+            gpu::quant_q8(pj_y_, pj_xq8_, N, c.val_dim(), true, s);
+            gemv_dense_q8(W.out, pj_xq8_, N, y, D_, s);
+        } else {
+            L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
+            gemv_dense(W.out, pj_r_, N, y, D_, s);
+        }
         return true;
     }
 
@@ -432,16 +446,29 @@ public:
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+        if (d_q8_on() && N <= 4) {
+            gpu::quant_q8(xr, pj_xq8_, N, D_, false, s);
+            gemv_dense_q8(W.q, pj_xq8_, N, pj_q_, 2 * c.q_dim(), s);
+            gemv_dense_q8(W.k, pj_xq8_, N, pj_k_, c.kv_dim(), s);
+            gemv_dense_q8(W.v, pj_xq8_, N, pj_v_, c.kv_dim(), s);
+            gemv_dense_q8(W.ix_qk, pj_xq8_, N, pj_ix_, as_.ix_width(), s);
+        } else {
+            gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
+            gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
+            gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
+            gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+        }
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
-        L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
-        gemv_dense(W.o, pj_r_, N, y, D_, s);
+        if (d_q8_on() && N <= 4) {
+            gpu::quant_q8(pj_o_, pj_xq8_, N, c.q_dim(), true, s);
+            gemv_dense_q8(W.o, pj_xq8_, N, y, D_, s);
+        } else {
+            L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+            gemv_dense(W.o, pj_r_, N, y, D_, s);
+        }
         return true;
     }
 
@@ -463,13 +490,26 @@ public:
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
-        gemv_dense(W.q, xr, 1, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, 1, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
+        if (d_q8_on()) {
+            gpu::quant_q8(xr, pj_xq8_, 1, D_, false, s);
+            gemv_dense_q8(W.q, pj_xq8_, 1, pj_q_, 2 * c.q_dim(), s);
+            gemv_dense_q8(W.k, pj_xq8_, 1, pj_k_, c.kv_dim(), s);
+            gemv_dense_q8(W.v, pj_xq8_, 1, pj_v_, c.kv_dim(), s);
+            gemv_dense_q8(W.ix_qk, pj_xq8_, 1, pj_ix_, as_.ix_width(), s);
+        } else {
+            gemv_dense(W.q, xr, 1, pj_q_, 2 * c.q_dim(), s);
+            gemv_dense(W.k, xr, 1, pj_k_, c.kv_dim(), s);
+            gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
+            gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
+        }
         if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
-        L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
-        gemv_dense(W.o, pj_r_, 1, y, D_, s);
+        if (d_q8_on()) {
+            gpu::quant_q8(pj_o_, pj_xq8_, 1, c.q_dim(), true, s);
+            gemv_dense_q8(W.o, pj_xq8_, 1, y, D_, s);
+        } else {
+            L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
+            gemv_dense(W.o, pj_r_, 1, y, D_, s);
+        }
         return true;
     }
 
@@ -490,13 +530,24 @@ public:
         if (!g.st.S) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        if (d_q8_on() && n <= 4) {
+            gpu::quant_q8(xr, pj_xq8_, n, D_, false, s);
+            gemv_dense_q8(W.qkv, pj_xq8_, n, pj_qkv_, c.conv_dim(), s);
+            gemv_dense_q8(W.z, pj_xq8_, n, pj_z_, c.val_dim(), s);
+        } else {
+            gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+            gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        }
         if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
         else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
         if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
-        L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
-        gemv_dense(W.out, pj_r_, n, y, D_, s);
+        if (d_q8_on() && n <= 4) {
+            gpu::quant_q8(pj_y_, pj_xq8_, n, c.val_dim(), true, s);
+            gemv_dense_q8(W.out, pj_xq8_, n, y, D_, s);
+        } else {
+            L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
+            gemv_dense(W.out, pj_r_, n, y, D_, s);
+        }
         return true;
     }
 
@@ -507,13 +558,26 @@ public:
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
-        gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        if (d_q8_on() && n <= 4) {
+            gpu::quant_q8(xr, pj_xq8_, n, D_, false, s);
+            gemv_dense_q8(W.q, pj_xq8_, n, pj_q_, 2 * c.q_dim(), s);
+            gemv_dense_q8(W.k, pj_xq8_, n, pj_k_, c.kv_dim(), s);
+            gemv_dense_q8(W.v, pj_xq8_, n, pj_v_, c.kv_dim(), s);
+            gemv_dense_q8(W.ix_qk, pj_xq8_, n, pj_ix_, as_.ix_width(), s);
+        } else {
+            gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+            gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+            gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+            gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        }
         if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
-        L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
-        gemv_dense(W.o, pj_r_, n, y, D_, s);
+        if (d_q8_on() && n <= 4) {
+            gpu::quant_q8(pj_o_, pj_xq8_, n, c.q_dim(), true, s);
+            gemv_dense_q8(W.o, pj_xq8_, n, y, D_, s);
+        } else {
+            L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
+            gemv_dense(W.o, pj_r_, n, y, D_, s);
+        }
         return true;
     }
 
@@ -686,6 +750,7 @@ private:
     size_t arena_bytes_ = 0;
     float *pj_qkv_ = nullptr, *pj_z_ = nullptr, *pj_a_ = nullptr, *pj_b_ = nullptr, *pj_y_ = nullptr, *pj_q_ = nullptr, *pj_k_ = nullptr, *pj_v_ = nullptr, *pj_ix_ = nullptr,
           *pj_o_ = nullptr, *pj_r_ = nullptr;
+    strata::ling32::gpu::Q8Blk* pj_xq8_ = nullptr;
 };
 
 }  // namespace
