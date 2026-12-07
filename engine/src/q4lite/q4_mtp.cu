@@ -121,6 +121,8 @@ struct Q4Mtp::Impl {
     int screen_rows = 0;
     bool use_screen = false;
     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
+    gpu::Q8Blk* xq8 = nullptr;      // [D / 64] Q8_1 rotated hidden state for lm_head Q4 screen
+    int* d_cand = nullptr;          // [512] top-512 candidate token indices for exact rescore
     int *d_dr = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
     float* conf_dst = nullptr;       // where the next head pass writes its confidence (nullptr: not computed)
@@ -312,7 +314,9 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     for (size_t n : fl) total += al(n * 4);
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
-    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(96 * 4);
+    const size_t xq8_b = al(static_cast<size_t>(D / 64) * sizeof(gpu::Q8Blk));
+    const size_t cand_b = al(512 * sizeof(int));
+    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(96 * 4) + xq8_b + cand_b;
     if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
@@ -325,6 +329,8 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return false; }
     if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return false; }
     I.Rsel = static_cast<float*>(take(HD * 4));
+    I.xq8 = static_cast<gpu::Q8Blk*>(take(xq8_b));
+    I.d_cand = static_cast<int*>(take(cand_b));
     {
         int* ip = static_cast<int*>(take(96 * 4));
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72);
@@ -477,18 +483,26 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     if (d_tok_out) {
         // final hyper-connection mixer + the target's lm_head on the selected row
         hc_read(fhc, Rsel, 1, false, x);
-        L::fwht128(x, xlast, 1, D, s);
         if (use_screen && screen_rows > 0) {
+            L::fwht128(x, xlast, 1, D, s);
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);
             if (conf_dst) gpu::top1_prob(lg, screen_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
+            L::fwht128(x, xlast, 1, D, s);
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
+        } else if (d_head_q4_on() && tgt->head_q4_qs && tgt->head_q4_sc) {
+            gpu::quant_q8(x, xq8, 1, D, true, s);
+            gpu::gemv_q4_head_q8(tgt->head_q4_qs, tgt->head_q4_sc, tgt->head.rows, tgt->head.cols, xq8, 1, lg, c.V, s);
+            gpu::head_topk512_rescore_s8f_q8(tgt->head.p, tgt->head.rows, tgt->head.cols, xq8, 1, lg, d_cand, s);
+            if (conf_dst) gpu::top1_prob(lg, c.V, conf_dst, s);
+            gpu::argmax_rows_q4(lg, 1, c.V, d_tok_out, 2048, s);
         } else {
+            L::fwht128(x, xlast, 1, D, s);
             gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
             if (conf_dst) gpu::top1_prob(lg, c.V, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, c.V, d_tok_out, 2048, s);

@@ -1,8 +1,8 @@
-# Strata-9070XT (`gfx1201-9070xt-qwen4`) — Qwen4-35B-A3B-Compact on AMD Radeon RX 9070 XT
+# Strata-9070XT (`gfx1201-9070xt-qwen4-q4head`) — Qwen4-35B-A3B-Compact on AMD Radeon RX 9070 XT
 
 An optimization branch of [Strata](https://github.com/Niko1221/Strata) (`main` @ `209be8e61`, `v0.2.28` / `strata-q4-lite` `0.1.75.2`, MIT License) tuned for **`Qwen4-35B-A3B-Compact.strata` + MTP + PLE** on the **16 GB AMD Radeon RX 9070 XT** (`gfx1201` / RDNA 4, Windows WDDM) up to **128K context**.
 
-> **Inkling-2-Mini branch:** [`gfx1201-9070xt`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/gfx1201-9070xt) · **Full diff vs upstream `main`:** [compare `main...gfx1201-9070xt-qwen4`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/main...gfx1201-9070xt-qwen4)
+> **Phase 5 branch (exact `S8_K` VRAM head):** [`gfx1201-9070xt-qwen4`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/gfx1201-9070xt-qwen4) · **Inkling-2-Mini branch:** [`gfx1201-9070xt`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/gfx1201-9070xt) · **Diff vs upstream `main`:** [compare `main...gfx1201-9070xt-qwen4-q4head`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/main...gfx1201-9070xt-qwen4-q4head)
 
 ## What Changed for 16 GB `gfx1201` (Windows WDDM)
 
@@ -14,22 +14,25 @@ An optimization branch of [Strata](https://github.com/Niko1221/Strata) (`main` @
    - Adds native `bool FP8_KV` support + 1-cycle RDNA4 `__builtin_amdgcn_cvt_pk_f32_fp8` decoding inside `prompt_attn_wmma_body` (`STRATA_HIP_WMMA_FP8=1` default), giving `--kv fp8` the same **1.34×** (`-25.4%`) matrix-core prefill speedup previously restricted to `--kv int8`.
 3. **Native RDNA4 `Q8_1` `sdot4` (`v_dot4_i32_iu8`) Decode & Verify GEMV (`q4_gemv.cu`, `q4_hc.cu`, `q4_mixers_fn.cu`, `q4_engine.cu`, `q4_main.cpp`):**
    - Adds 64-wide `Q8_1` (`Q8Blk`) `__dp4a` (`__builtin_amdgcn_sudot4`) kernels for file-form `S8_K` (`gemv_s8f_q8`) and `S6_K` (`gemv_s6f_q8`), fused `N=1..4` hyper-connections (`hc_read_fused_fq8` with `DPB=8` early-load `k_hc_up_mix_fq8`), and routes GDN/Attention projections, PLE, `lm_head`, shared-down, and routed MoE (`N=1..4`) through `sdot4` inside captured `hipGraph` segments (`STRATA_Q4_DECODE_Q8=1` default for `rx9070-wddm`, cutting verify latency by **-1.4 to -1.5 ms/round** while preserving **100% Plain-vs-MTP `IDENTICAL`** parity).
-4. **Windows Clang 22 HIP Build & Tight MoE Grid Fixes (`q4_elastic.cu`, `q4_moe.cu`):**
+4. **Planar Q4 `lm_head` Candidate Screen + Pinned-Host `S8_K` Rescore (`q4_gemv.cu`, `q4_model.cu`, `q4_engine.cu`, `q4_mtp.cu`):**
+   - Quantizes `lm_head.weight` (`[248320, 2048]`, `496 MiB` `S8_K`) at load time into a compact planar 4-bit Q4 table (`258 MiB`: `uint8` nibbles + FP16 group scales), scores all `248,320` rows using RDNA4 `sdot4`, selects top-512 candidates (`64 × 8`), and rescores them in exact `S8_K` across both target decode/verify (`N=1..4`) and MTP drafting (`2×`/round).
+   - Moves the full `496 MiB` `S8_K` `lm_head.weight` to pinned zero-copy host memory (`STRATA_Q4_HOST_HEAD=1` default alongside `STRATA_Q4_HEAD_Q4=1`), saving **net `-238 MiB` VRAM** (`trunk 2.11 → 1.62 GiB`) so **100.0% (`10,240/10,240`) of routed experts fit in VRAM even at 128K context (`0` swaps)**.
+5. **Windows Clang 22 HIP Build & Tight MoE Grid Fixes (`q4_elastic.cu`, `q4_moe.cu`):**
    - Fixes the Windows Clang 22 + MSVC 14.50 duplicate `std::min<int64_t>` ABI mangling symbol in `q4_elastic.cu` and bounds grouped MoE `max_tiles` by pair count `P` in `q4_moe.cu`.
 
 ## Measured Benchmarks (`Qwen4-35B-A3B-Compact.strata`, RX 9070 XT 16 GB, Windows WDDM)
 
-Measured with zero manual `STRATA_Q4_*` overrides (`--spec 2 --gen 64`; **Baseline** = upstream `209be8e61` with `GRAPH=1`, `ONE_STREAM=1`, `--kv int8`, stock `1.44 GiB` packed S8 & reserve). All Plain vs MTP `K=2` greedy runs verify **100% `IDENTICAL`** (`prompts_parity.txt`: `3/3 IDENTICAL`, `106.95` plain / `148.56 tok/s` MTP, verify `14.8–15.0 ms/round`).
+Measured with zero manual `STRATA_Q4_*` overrides (`--spec 2 --gen 64`; **Baseline** = upstream `209be8e61` with `GRAPH=1`, `ONE_STREAM=1`, `--kv int8`, stock `1.44 GiB` packed S8 & reserve). All Plain vs MTP `K=2` greedy runs verify **100% `IDENTICAL`** (`prompts_parity.txt`: `3/3 IDENTICAL`, `108.54` plain / **`160.61 tok/s`** MTP, verify `13.8–14.1 ms/round`).
 
 | Context | KV Format | Baseline Prefill | Optimized Prefill | Baseline Plain / MTP | Optimized Plain / MTP | Verify / Round |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **512** (`ctx=32K`) | `int8` | 0.44 s | **0.31 s** | 87.2 / 118.8 tps | **97.9 / 147.7 tps** | **15.1 ms** |
-| **32K** (`ctx=64K`) | `int8` | 23.90 s | **10.19 s** (2.35×) | 52.5 / 70.2 tps | **106.1 / 175.0 tps** (2.49×) | **15.6 ms** |
-| **32K** (`ctx=64K`) | `fp8` | — | **10.22 s** | — | **103.6 / 173.3 tps** | **15.7 ms** |
-| **65K** (`ctx=96K`) | `fp8` | 46.29 s | **21.38 s** (2.17×) | 38.5 / 79.7 tps | **101.3 / 157.9 tps** (1.98×) | **16.0 ms** |
-| **128K** (`ctx=131K`) | `fp8` | 124.98 s | **50.89 s** (2.46×) | 35.0 / 72.7 tps | **66.1 / 112.5 tps** (1.55×) | **23.1 ms** |
+| **512** (`ctx=32K`) | `int8` | 0.44 s | **0.31 s** | 87.2 / 118.8 tps | **100.7 / 157.2 tps** | **14.2 ms** |
+| **32K** (`ctx=64K`) | `int8` | 23.90 s | **10.22 s** (2.34×) | 52.5 / 70.2 tps | **107.2 / 185.1 tps** (2.64×) | **14.8 ms** |
+| **32K** (`ctx=64K`) | `fp8` | — | **10.19 s** | — | **107.1 / 183.3 tps** | **14.8 ms** |
+| **65K** (`ctx=96K`) | `fp8` | 46.29 s | **21.25 s** (2.18×) | 38.5 / 79.7 tps | **104.5 / 167.4 tps** (2.10×) | **15.1 ms** |
+| **128K** (`ctx=131K`) | `fp8` | 124.98 s | **45.97 s** (2.72×) | 35.0 / 72.7 tps | **66.4 / 117.0 tps** (1.61×) | **22.2 ms** |
 
-<sub>Native `--kv fp8` RDNA4 WMMA (`STRATA_HIP_WMMA_FP8=1` vs `0`) cuts FP8-KV prefill from `13.76 → 10.25 s` (32K), `28.58 → 21.34 s` (65K), and `68.15 → 50.87 s` (128K; spec prefill `107.59 → 76.13 s`). Sampled MTP (`--temp 0.7 --top-p 0.9` at 512) reaches **`103.4` plain / `156.6 tps` MTP** (`verify 16.0 ms/round`).</sub>
+<sub>Native `--kv fp8` RDNA4 WMMA (`STRATA_HIP_WMMA_FP8=1` vs `0`) + full-VRAM `128K` experts (`HOST_HEAD=1`) cut FP8-KV prefill from `68.15 → 45.97 s` at 128K. Sampled MTP (`--temp 0.7 --top-p 0.9` at 512) reaches **`100.9` plain / `170.1 tps` MTP** (`verify 15.0 ms/round`).</sub>
 
 ## Building & Running `strata-q4-lite` on Windows HIP
 
@@ -65,6 +68,8 @@ $env:HIP_VISIBLE_DEVICES = "1"
 | `STRATA_HIP_WMMA` / `STRATA_HIP_WMMA_MIN_Q` | `auto` / `1024` | RDNA4 matrix-core prefill threshold (`n_q >= MIN_Q`) |
 | `STRATA_HIP_WMMA_FP8` | `1` | Native `cvt_pk_f32_fp8` FP8-KV support inside WMMA prompt attention |
 | `STRATA_Q4_DECODE_Q8` | `1` | RDNA4 `Q8_1` `sdot4` decode & verify (`S8_K`/`S6_K` trunk, fused HC, routed MoE; `=0` reverts to FP32) |
+| `STRATA_Q4_HEAD_Q4` | `1` | Planar Q4 `lm_head` candidate screen (`258 MiB`) + top-512 exact `S8_K` rescore (`=0` keeps full `S8_K` head) |
+| `STRATA_Q4_HOST_HEAD` | `1` (with `HEAD_Q4=1`) | Pin full `S8_K` `lm_head` (`496 MiB`) in zero-copy host RAM (`-238 MiB` net VRAM, keeping `100%` experts in VRAM at 128K) |
 
 ---
 

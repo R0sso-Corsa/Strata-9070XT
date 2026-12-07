@@ -19,4 +19,9 @@ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* o
 void gemv_s8f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
 void gemv_s6f_q8(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
 
+// Phase 6: Planar 4-bit Q4 candidate screen for lm_head + top-512 exact S8_K rescore (N = 1..4, K % 256 == 0)
+void build_head_q4(const uint8_t* W_s8f, int rows, int K, uint8_t* q4_qs, void* q4_sc_half, cudaStream_t s);
+void gemv_q4_head_q8(const uint8_t* q4_qs, const void* q4_sc_half, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
+void head_topk512_rescore_s8f_q8(const uint8_t* W_s8f, int V, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* lg, int* cand_idx, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

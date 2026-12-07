@@ -127,6 +127,7 @@ struct Q4Engine::Impl {
     cudaGraphExec_t gwinS[17] = {nullptr}, gcomS[17] = {nullptr};
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
     gpu::Q8Blk *xq8 = nullptr, *shq8 = nullptr;   // Q8_1 activations for decode / verify sdot4 GEMV (Stage 5)
+    int* d_head_cand = nullptr;                   // Phase 6: top-512 candidate token indices per row [16 * 512]
     // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
     uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
     int* d_iota = nullptr;
@@ -281,7 +282,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
-    if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
+    if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err) ||
+        !dalloc(&I.d_head_cand, static_cast<size_t>(16) * 512, "head_cand", err)) return false;
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
@@ -396,6 +398,7 @@ void Q4Engine::destroy() {
     if (I.d_iota) { cudaFree(I.d_iota); I.d_iota = nullptr; }
     if (I.h_embstage) { cudaFreeHost(I.h_embstage); I.h_embstage = nullptr; }
     if (I.d_argmax) { cudaFree(I.d_argmax); I.d_argmax = nullptr; }
+    if (I.d_head_cand) { cudaFree(I.d_head_cand); I.d_head_cand = nullptr; }
     if (I.xq8) { cudaFree(I.xq8); I.xq8 = nullptr; }
     if (I.shq8) { cudaFree(I.shq8); I.shq8 = nullptr; }
     I.spec_open = false;
@@ -626,7 +629,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
         } else if (n_logits > 0) {
             const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
-            if (d_q8_head_on() && n_logits <= 4) {
+            if (d_head_q4_on() && m_->head_q4_qs && m_->head_q4_sc && n_logits <= 4) {
+                gpu::quant_q8(xl, I.xq8, n_logits, D, true, st);
+                gpu::gemv_q4_head_q8(m_->head_q4_qs, m_->head_q4_sc, m_->head.rows, m_->head.cols, I.xq8, n_logits, I.lg, c.V, st);
+                gpu::head_topk512_rescore_s8f_q8(m_->head.p, m_->head.rows, m_->head.cols, I.xq8, n_logits, I.lg, I.d_head_cand, st);
+            } else if (d_q8_head_on() && n_logits <= 4) {
                 gpu::quant_q8(xl, I.xq8, n_logits, D, true, st);
                 gemv_dense_q8(m_->head, I.xq8, n_logits, I.lg, c.V, st);
             } else {

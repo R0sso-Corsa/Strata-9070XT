@@ -89,6 +89,13 @@ inline bool d_q8_head_on() {
     }();
     return on;
 }
+inline bool d_head_q4_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q4_HEAD_Q4");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
 // STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
 inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
 inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
@@ -155,6 +162,11 @@ public:
     // when less than keep_free bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
     uint64_t packed_bytes = 0;
+    bool build_head_q4(std::string& err);
+    uint8_t* head_q4_qs = nullptr;
+    void* head_q4_sc = nullptr;
+    uint64_t head_q4_bytes = 0;
+    const uint8_t* h_head = nullptr;   // STRATA_Q4_HOST_HEAD=1: pinned zero-copy host S8_K lm_head.weight
     void release();
 
     Q4Cfg cfg;
@@ -178,6 +190,7 @@ private:
     size_t arena_size_ = 0;
     uint8_t* sec4_ = nullptr;
     uint8_t* h_embed_buf_ = nullptr;
+    uint8_t* h_head_buf_ = nullptr;
     uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)
     int device_ = 0;
     std::vector<void*> packed_bufs_;

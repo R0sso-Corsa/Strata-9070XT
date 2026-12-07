@@ -319,11 +319,14 @@ int main(int argc, char** argv) {
     }
     if (is_rx9070_wddm) {
         // RX 9070 XT 16 GB Windows WDDM: enable RDNA4 WMMA prompt attention for prefill chunks (>= 1024 tokens, keeping short prompts and verify windows on exact FP32),
-        // avoid 1.44 GiB duplicate packed S8 spill by default, and use RDNA4 Q8_1 sdot4 GEMV for decode/verify.
+        // avoid 1.44 GiB duplicate packed S8 spill by default, use RDNA4 Q8_1 sdot4 GEMV for decode/verify, and use planar Q4 lm_head screen + pinned host rescore (-238 MiB net VRAM).
         set_env_if_unset("STRATA_HIP_WMMA", "auto");
         set_env_if_unset("STRATA_HIP_WMMA_MIN_Q", "1024");
         set_env_if_unset("STRATA_Q4_PACK_MODE", "0");
         set_env_if_unset("STRATA_Q4_DECODE_Q8", "1");
+        set_env_if_unset("STRATA_Q4_HEAD_Q4", "1");
+        const char* hq4 = std::getenv("STRATA_Q4_HEAD_Q4");
+        if (hq4 && hq4[0] == '1') set_env_if_unset("STRATA_Q4_HOST_HEAD", "1");
     }
     // Non-gfx12 HIP GPUs: keep the serve+MTP verify-window graph auto-enable while leaving plain CLI decode unchanged.
     if (o.serve && !o.mtp.empty() && o.spec > 0) {
@@ -430,12 +433,16 @@ int main(int argc, char** argv) {
         const char* wmma_env = std::getenv("STRATA_HIP_WMMA");
         const char* pack_env = std::getenv("STRATA_Q4_PACK_MODE");
         const char* q8_env = std::getenv("STRATA_Q4_DECODE_Q8");
-        std::printf("q4lite: rx9070-wddm profile active (graph=%s, one_stream=%s, wmma=%s, pack_mode=%s, decode_q8=%s, vram_reserve=%llu MiB)\n",
+        const char* hq4_env = std::getenv("STRATA_Q4_HEAD_Q4");
+        const char* hh_env = std::getenv("STRATA_Q4_HOST_HEAD");
+        std::printf("q4lite: rx9070-wddm profile active (graph=%s, one_stream=%s, wmma=%s, pack_mode=%s, decode_q8=%s, head_q4=%s, host_head=%s, vram_reserve=%llu MiB)\n",
                     std::getenv("STRATA_Q4_GRAPH") ? std::getenv("STRATA_Q4_GRAPH") : "0",
                     std::getenv("STRATA_Q4_ONE_STREAM") ? std::getenv("STRATA_Q4_ONE_STREAM") : "0",
                     wmma_env ? wmma_env : "0",
                     pack_env ? pack_env : "2",
                     q8_env ? q8_env : "0",
+                    hq4_env ? hq4_env : "0",
+                    hh_env ? hh_env : "0",
                     static_cast<unsigned long long>(o.vram_reserve_mb));
     }
 #endif
@@ -460,6 +467,7 @@ int main(int argc, char** argv) {
     }
     lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && total0 < (20ull << 30));   // 12 GB cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    if (!model.build_head_q4(err)) { std::fprintf(stderr, "build_head_q4: %s\n", err.c_str()); return 1; }
 
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
@@ -540,7 +548,8 @@ int main(int argc, char** argv) {
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         std::printf("%s\n%s\n", kv_el.report().c_str(), el_experts.report().c_str());
         if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+        std::printf("%s, packed S8 copies %.2f GiB, Q4 head %.0f MiB%s%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.head_q4_bytes / 1048576.0,
+                    model.h_embed ? ", embed_tokens on the host" : "", model.h_head ? ", lm_head on the host" : "");
     } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
@@ -554,7 +563,8 @@ int main(int argc, char** argv) {
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+        std::printf("%s, packed S8 copies %.2f GiB, Q4 head %.0f MiB%s%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.head_q4_bytes / 1048576.0,
+                    model.h_embed ? ", embed_tokens on the host" : "", model.h_head ? ", lm_head on the host" : "");
     }
 
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is

@@ -121,7 +121,28 @@ struct LoaderImpl {
         const Q4Cfg& c = m.cfg;
         const int D = c.D;
         const std::string lm = "model.language_model.";
-        if (!mat("lm_head.weight", c.V, D, m.head)) return false;
+        const bool host_head = [] { const char* e = std::getenv("STRATA_Q4_HOST_HEAD"); return e && e[0] == '1'; }();
+        if (host_head) {
+            const TensorInfo* t = find("lm_head.weight");
+            if (!t || !shape_is(*t, {c.V, D})) return false;
+            if (!ling32::fmt_is_sk(t->fmt) || ling32::fmt_sk_code(t->fmt) != 8 || (D % 256) != 0) { err = "lm_head.weight is not S8_K"; return false; }
+            if (t->bytes != static_cast<uint64_t>(c.V) * (D / 256) * sk_bytes(8)) { err = "tensor lm_head.weight: byte count"; return false; }
+            if (!dry) {
+                void* hp = nullptr;
+                cudaError_t e = cudaHostAlloc(&hp, static_cast<size_t>(t->bytes), cudaHostAllocPortable | cudaHostAllocMapped);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaHostAlloc (lm_head)"); return false; }
+                m.h_head_buf_ = static_cast<uint8_t*>(hp);
+                if (!f.read_tensor(*t, 1, hp, err)) return false;
+                void* dp = nullptr;
+                e = cudaHostGetDevicePointer(&dp, hp, 0);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaHostGetDevicePointer (lm_head)"); return false; }
+                m.h_head = m.h_head_buf_;
+                m.head.p = static_cast<const uint8_t*>(dp);
+            }
+            m.head.code = 8; m.head.rows = c.V; m.head.cols = D;
+        } else if (!mat("lm_head.weight", c.V, D, m.head)) {
+            return false;
+        }
         if (opt.embed_on_host) {
             const TensorInfo* t = find(lm + "embed_tokens.weight");
             if (!t) return false;
@@ -284,7 +305,7 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
             add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
         }
     } else {
-        add(head);
+        if (!h_head) add(head);
         add(mixer.down); add(mixer.up);
         for (Layer& L : layers) {
             add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
@@ -317,15 +338,36 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     return true;
 }
 
+bool GpuModel::build_head_q4(std::string& err) {
+    if (!d_head_q4_on() || head_q4_qs || !head.p || head.code != 8 || (head.cols & 255) != 0) return true;
+    const size_t qb = static_cast<size_t>(head.rows) * static_cast<size_t>(head.cols / 2);
+    const size_t sb = static_cast<size_t>(head.rows) * static_cast<size_t>(head.cols / 64) * 2;
+    cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&head_q4_qs), qb);
+    if (e != cudaSuccess) { head_q4_qs = nullptr; err = cuda_err(e, "cudaMalloc (head_q4 qs)"); return false; }
+    e = cudaMalloc(&head_q4_sc, sb);
+    if (e != cudaSuccess) { cudaFree(head_q4_qs); head_q4_qs = nullptr; head_q4_sc = nullptr; err = cuda_err(e, "cudaMalloc (head_q4 sc)"); return false; }
+    gpu::build_head_q4(head.p, head.rows, head.cols, head_q4_qs, head_q4_sc, 0);
+    e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { cudaFree(head_q4_qs); cudaFree(head_q4_sc); head_q4_qs = nullptr; head_q4_sc = nullptr; err = cuda_err(e, "build_head_q4 sync"); return false; }
+    head_q4_bytes = qb + sb;
+    return true;
+}
+
 void GpuModel::release() {
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
     packed_bytes = 0;
+    if (head_q4_qs) cudaFree(head_q4_qs);
+    if (head_q4_sc) cudaFree(head_q4_sc);
+    head_q4_qs = nullptr;
+    head_q4_sc = nullptr;
+    head_q4_bytes = 0;
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(const_cast<uint8_t**>(slab_tab_));
     if (h_embed_buf_) cudaFreeHost(h_embed_buf_);
+    if (h_head_buf_) cudaFreeHost(h_head_buf_);
     if (h_sec4_) cudaFreeHost(h_sec4_);
     h_sec4_ = nullptr;
     expert_vram_bytes = expert_host_bytes = 0;
@@ -335,7 +377,9 @@ void GpuModel::release() {
     d_experts = nullptr;
     slab_tab_ = nullptr;
     h_embed_buf_ = nullptr;
+    h_head_buf_ = nullptr;
     h_embed = nullptr;
+    h_head = nullptr;
     d_sec4 = nullptr;
     d_slab_ptrs = nullptr;
     layers.clear();
