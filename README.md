@@ -2,7 +2,7 @@
 
 An optimization fork/branch of [Strata](https://github.com/Niko1221/Strata) (`main` @ `03bb4f48b`, MIT License) built for **`strata-inkling`** running `Inkling-2-Mini-SQ-10.strata` on the **16 GB AMD Radeon RX 9070 XT** (`gfx1201`, 640 GB/s GDDR6, Windows WDDM) up to full **128K context** with **DFlash 2** speculative decoding.
 
-> **Full diff vs upstream `main`:** [compare `main...gfx1201-9070xt`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/main...gfx1201-9070xt)
+> **Full Benchmarks:** [Google Sheet (Qwen4 Phases 1–6 & Inkling Steps 1–12f)](https://docs.google.com/spreadsheets/d/1Kzw05W9CVT5hSkCHCZUhle--FZLwwCRsfWuQuAlkYhE/edit) · **Qwen4-35B-A3B branch (`q4head`):** [`gfx1201-9070xt-qwen4-q4head`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/gfx1201-9070xt-qwen4-q4head) · **Full diff vs upstream `main`:** [compare `main...gfx1201-9070xt`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/main...gfx1201-9070xt)
 
 ## Why This Project Exists
 
@@ -39,6 +39,8 @@ Upstream Strata's fast RDNA4 path (`STRATA_INK_R9700`) gates on `>= 28 GiB` VRAM
 - Paired with `dflash2.safetensors` (`M=8` verify cap at long context, 64-split global verify) to sustain **150–198 tok/s** greedy from 4K to 128K context, and `df2_spec_step_sampled_r9700()` (`supports_sampled_spec()`) runs on-GPU lossless stochastic tree verification (`temp > 0`) for fast Web UI chat without copying 200K logits to the CPU.
 
 ## Measured Benchmarks (`Inkling-2-Mini-SQ-10.strata`, RX 9070 XT 16 GB, Windows WDDM)
+
+Full multi-tab benchmark workbook (Summary, Qwen4 Phases 1–6, and Inkling 2 Mini Steps 1–12f): **[Strata RX 9070 XT Benchmarks (Google Sheets)](https://docs.google.com/spreadsheets/d/1Kzw05W9CVT5hSkCHCZUhle--FZLwwCRsfWuQuAlkYhE/edit)**.
 
 Both builds measured on the same RX 9070 XT (Windows WDDM) with `--kv fp8 --gen 128`. **Upstream** = unmodified `main` @ `03bb4f48b` (default settings). **Optimized** = commit `8f684a77b` with `--fast-kernels`. Speedups are vs upstream in the same mode.
 
