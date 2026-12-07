@@ -2,7 +2,7 @@
 
 An optimization branch of [Strata](https://github.com/Niko1221/Strata) (`main` @ `209be8e61`, `v0.2.28` / `strata-q4-lite` `0.1.75.2`, MIT License) tuned for **`Qwen4-35B-A3B-Compact.strata` + MTP + PLE** on the **16 GB AMD Radeon RX 9070 XT** (`gfx1201` / RDNA 4, Windows WDDM) up to **128K context**.
 
-> **Phase 5 branch (exact `S8_K` VRAM head):** [`gfx1201-9070xt-qwen4`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/gfx1201-9070xt-qwen4) · **Inkling-2-Mini branch:** [`gfx1201-9070xt`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/gfx1201-9070xt) · **Diff vs upstream `main`:** [compare `main...gfx1201-9070xt-qwen4-q4head`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/main...gfx1201-9070xt-qwen4-q4head)
+> **Phase 5 branch (exact `S8_K` VRAM head):** [`gfx1201-9070xt-qwen4`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/gfx1201-9070xt-qwen4) · **Inkling-2-Mini branch:** [`gfx1201-9070xt`](https://github.com/R0sso-Corsa/Strata-9070XT/tree/gfx1201-9070xt) · **Full Benchmarks:** [Google Sheet (Qwen4 Phases 1–6 & Inkling Steps 1–12f)](https://docs.google.com/spreadsheets/d/1Kzw05W9CVT5hSkCHCZUhle--FZLwwCRsfWuQuAlkYhE/edit) · **Diff vs upstream `main`:** [compare `main...gfx1201-9070xt-qwen4-q4head`](https://github.com/R0sso-Corsa/Strata-9070XT/compare/main...gfx1201-9070xt-qwen4-q4head)
 
 ## What Changed for 16 GB `gfx1201` (Windows WDDM)
 
@@ -21,6 +21,8 @@ An optimization branch of [Strata](https://github.com/Niko1221/Strata) (`main` @
    - Fixes the Windows Clang 22 + MSVC 14.50 duplicate `std::min<int64_t>` ABI mangling symbol in `q4_elastic.cu` and bounds grouped MoE `max_tiles` by pair count `P` in `q4_moe.cu`.
 
 ## Measured Benchmarks (`Qwen4-35B-A3B-Compact.strata`, RX 9070 XT 16 GB, Windows WDDM)
+
+Full multi-tab benchmark workbook (Summary, Qwen4 Phases 1–6, and Inkling 2 Mini Steps 1–12f): **[Strata RX 9070 XT Benchmarks (Google Sheets)](https://docs.google.com/spreadsheets/d/1Kzw05W9CVT5hSkCHCZUhle--FZLwwCRsfWuQuAlkYhE/edit)**.
 
 Measured with zero manual `STRATA_Q4_*` overrides (`--spec 2 --gen 64`; **Baseline** = upstream `209be8e61` with `GRAPH=1`, `ONE_STREAM=1`, `--kv int8`, stock `1.44 GiB` packed S8 & reserve). All Plain vs MTP `K=2` greedy runs verify **100% `IDENTICAL`** (`prompts_parity.txt`: `3/3 IDENTICAL`, `108.54` plain / **`160.61 tok/s`** MTP, verify `13.8–14.1 ms/round`).
 
