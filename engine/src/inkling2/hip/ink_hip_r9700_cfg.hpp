@@ -107,7 +107,7 @@ inline bool exact_env_on() noexcept {
 }
 
 inline bool rx9070_env_on() noexcept {
-    static const bool on = parse_env_truthy("STRATA_INK_RX9070", false);
+    static const bool on = parse_env_truthy("STRATA_INK_RX9070", true);
     return on;
 }
 
