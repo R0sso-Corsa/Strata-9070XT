@@ -284,7 +284,8 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
 }
 #else   // STRATA_USE_HIP: tc8_body for gfx11 / gfx12
 #if defined(__GFX12__)
-typedef int iu8frag_t __attribute__((ext_vector_type(2)));   // gfx12: 8 int8 a lane (row l % 16, k = 8 (l / 16) .. +7)
+typedef int iu8frag_t __attribute__((ext_vector_type(2)));     // gfx12: 8 int8 a lane (row l % 16, k = 8 (l / 16) .. +7)
+typedef int iu8frag32_t __attribute__((ext_vector_type(4)));   // gfx12: 16 int8 a lane for 16x16x32 WMMA (k = 16 (l / 16) .. +15)
 #else
 typedef int iu8frag_t __attribute__((ext_vector_type(4)));   // gfx11: 16 int8 a lane (row l % 16, all 16 k; lanes 16..31 repeat lanes 0..15)
 #endif
@@ -312,6 +313,17 @@ __device__ __forceinline__ iacc_t wmma_iu8(const iu8frag_t& a, const iu8frag_t& 
     return c;   // host pass / non-WMMA targets: never run
 #endif
 }
+#if defined(__GFX12__)
+__device__ __forceinline__ iacc_t wmma_iu8_k32(const iu8frag32_t& a, const iu8frag32_t& b, const iacc_t& c) {
+#if __has_builtin(__builtin_amdgcn_wmma_i32_16x16x32_iu8_w32_gfx12)
+    return __builtin_amdgcn_wmma_i32_16x16x32_iu8_w32_gfx12(true, a, true, b, c, false);
+#else
+    const iu8frag_t a0 = {a[0], a[1]}, a1 = {a[2], a[3]};
+    const iu8frag_t b0 = {b[0], b[1]}, b1 = {b[2], b[3]};
+    return wmma_iu8(a1, b1, wmma_iu8(a0, b0, c));
+#endif
+}
+#endif
 
 template <int C, bool DN, int NS, int TN>
 __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const int8_t* __restrict__ x1,

@@ -24,6 +24,8 @@ struct LoaderImpl {
     bool dry = true;
     size_t cursor = 0;
     uint8_t* stage = nullptr;
+    uint8_t* q4_tmp = nullptr;
+    size_t max_q4_tmp = 0;
     uint64_t verify_fail = 0;
 
     LoaderImpl(GpuModel& mm, const Q4File& ff, const LoadOptions& o, std::string& e) : m(mm), f(ff), opt(o), err(e) {}
@@ -74,17 +76,89 @@ struct LoaderImpl {
         return ok;
     }
 
-    // S_K matrix [rows, cols]
-    bool mat(const std::string& name, int rows, int cols, DevMat& out) {
+    // S_K matrix [rows, cols] (optionally transcoded in-place into planar Q4_g64 when q4_mask & grp_bit)
+    bool mat(const std::string& name, int rows, int cols, DevMat& out, uint32_t grp_bit = 0) {
         const TensorInfo* t = find(name);
         if (!t || !shape_is(*t, {rows, cols})) return false;
         if (!ling32::fmt_is_sk(t->fmt)) { err = "tensor " + name + " is not an S_K matrix (" + t->fmt_str + ")"; return false; }
         if (cols % 256) { err = "tensor " + name + ": cols not a multiple of 256"; return false; }
         const int code = ling32::fmt_sk_code(t->fmt);
         if (t->bytes != static_cast<uint64_t>(rows) * (cols / 256) * sk_bytes(code)) { err = "tensor " + name + ": byte count"; return false; }
+        const int qb = d_trunk_group_bits(grp_bit);
+        if (qb == 8 && code == 8) {
+            const size_t q_b = static_cast<size_t>(rows) * cols;
+            const size_t e_b = static_cast<size_t>(rows) * (cols / 64) * 4;
+            const size_t q_at = slot(q_b);
+            const size_t e_at = slot(e_b);
+            if (dry) {
+                if (t->bytes > max_q4_tmp) max_q4_tmp = static_cast<size_t>(t->bytes);
+            } else {
+                const uint64_t base = f.section_offset(1) + t->off;
+                for (uint64_t done = 0; done < t->bytes; done += kStage) {
+                    const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, t->bytes - done));
+                    if (!f.reader().read_at(base + done, stage, n, err)) return false;
+                    cudaError_t ce = cudaMemcpy(q4_tmp + done, stage, n, cudaMemcpyHostToDevice);
+                    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMemcpy H2D (q4_tmp)"); return false; }
+                }
+                int8_t* qp = reinterpret_cast<int8_t*>(m.arena_ + q_at);
+                float* ep = reinterpret_cast<float*>(m.arena_ + e_at);
+                ling32::gpu::repack_s8(q4_tmp, rows, cols, qp, ep, 0);
+                out.qp = qp;
+                out.ep = ep;
+            }
+            out.p = nullptr;
+            out.q_lo = nullptr;
+            out.q_hi = nullptr;
+            out.q_sc = nullptr;
+            out.q_bits = 0;
+            out.code = code;
+            out.rows = rows;
+            out.cols = cols;
+            m.trunk_bytes += q_b + e_b;
+            return true;
+        }
+        const bool do_s6 = (qb == 5) || [] { const char* e = std::getenv("STRATA_Q4_TRUNK_S6"); return e && e[0] == '1'; }();
+        if ((qb == 5 || qb == 6) && (code == 8 || (code == 6 && do_s6))) {
+            const size_t q_lo_b = static_cast<size_t>(rows) * (cols / 2);
+            const size_t q_hi_b = static_cast<size_t>(rows) * (cols / (qb == 5 ? 8 : 4));
+            const size_t q_sc_b = static_cast<size_t>(rows) * (cols / 64) * 4;
+            const size_t lo_at = slot(q_lo_b);
+            const size_t hi_at = slot(q_hi_b);
+            const size_t sc_at = slot(q_sc_b);
+            if (dry) {
+                if (t->bytes > max_q4_tmp) max_q4_tmp = static_cast<size_t>(t->bytes);
+            } else {
+                const uint64_t base = f.section_offset(1) + t->off;
+                for (uint64_t done = 0; done < t->bytes; done += kStage) {
+                    const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, t->bytes - done));
+                    if (!f.reader().read_at(base + done, stage, n, err)) return false;
+                    cudaError_t ce = cudaMemcpy(q4_tmp + done, stage, n, cudaMemcpyHostToDevice);
+                    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMemcpy H2D (q4_tmp)"); return false; }
+                }
+                gpu::build_sk_q(q4_tmp, code, qb, rows, cols, m.arena_ + lo_at, m.arena_ + hi_at, reinterpret_cast<float*>(m.arena_ + sc_at), 0);
+                out.q_lo = m.arena_ + lo_at;
+                out.q_hi = m.arena_ + hi_at;
+                out.q_sc = reinterpret_cast<const float*>(m.arena_ + sc_at);
+            }
+            out.p = nullptr;
+            out.qp = nullptr;
+            out.ep = nullptr;
+            out.q_bits = qb;
+            out.code = code;
+            out.rows = rows;
+            out.cols = cols;
+            m.trunk_bytes += q_lo_b + q_hi_b + q_sc_b;
+            return true;
+        }
         const size_t at = slot(t->bytes);
         if (!upload_raw(*t, 1, at)) return false;
         out.p = dev(at);
+        out.qp = nullptr;
+        out.ep = nullptr;
+        out.q_lo = nullptr;
+        out.q_hi = nullptr;
+        out.q_sc = nullptr;
+        out.q_bits = 0;
         out.code = code;
         out.rows = rows;
         out.cols = cols;
@@ -110,10 +184,10 @@ struct LoaderImpl {
     bool hc(const std::string& p, HcWeights& h, bool inject) {
         const Q4Cfg& c = m.cfg;
         const int hd = c.hcD();
-        if (!f32(p + ".hc_norm.weight", hd, h.norm) || !mat(p + ".input_mix_weight_down.weight", c.hc_rank, hd, h.down) ||
-            !mat(p + ".input_mix_weight_up.weight", hd, c.hc_rank, h.up))
+        if (!f32(p + ".hc_norm.weight", hd, h.norm) || !mat(p + ".input_mix_weight_down.weight", c.hc_rank, hd, h.down, 1u) ||
+            !mat(p + ".input_mix_weight_up.weight", hd, c.hc_rank, h.up, 1u))
             return false;
-        if (inject && !mat(p + ".block_inject_weight.weight", c.hc, hd, h.inject)) return false;
+        if (inject && !mat(p + ".block_inject_weight.weight", c.hc, hd, h.inject, 1u)) return false;
         return true;
     }
 
@@ -169,15 +243,15 @@ struct LoaderImpl {
             if (L.is_full) {
                 AttnLayer& a = L.attn;
                 const std::string pa = p + ".self_attn";
-                if (!mat(pa + ".q_proj.weight", c.n_head * 2 * c.head_dim, D, a.q) || !mat(pa + ".k_proj.weight", c.kv_dim(), D, a.k) || !mat(pa + ".v_proj.weight", c.kv_dim(), D, a.v) ||
-                    !mat(pa + ".o_proj.weight", D, c.q_dim(), a.o) || !f32(pa + ".q_norm.weight", c.head_dim, a.q_norm) || !f32(pa + ".k_norm.weight", c.head_dim, a.k_norm) ||
-                    !mat(pa + ".indexer.index_qk_proj.weight", (c.ix_heads + c.ix_kv_heads) * c.ix_dim, D, a.ix_qk) ||
+                if (!mat(pa + ".q_proj.weight", c.n_head * 2 * c.head_dim, D, a.q, 16u) || !mat(pa + ".k_proj.weight", c.kv_dim(), D, a.k, 16u) || !mat(pa + ".v_proj.weight", c.kv_dim(), D, a.v, 16u) ||
+                    !mat(pa + ".o_proj.weight", D, c.q_dim(), a.o, 16u) || !f32(pa + ".q_norm.weight", c.head_dim, a.q_norm) || !f32(pa + ".k_norm.weight", c.head_dim, a.k_norm) ||
+                    !mat(pa + ".indexer.index_qk_proj.weight", (c.ix_heads + c.ix_kv_heads) * c.ix_dim, D, a.ix_qk, 16u) ||
                     !f32(pa + ".indexer.q_layernorm.weight", c.ix_dim, a.ix_q_ln) || !f32(pa + ".indexer.k_layernorm.weight", c.ix_dim, a.ix_k_ln))
                     return false;
             } else {
                 GdnLayer& g = L.gdn;
                 const std::string pa = p + ".linear_attn";
-                if (!mat(pa + ".in_proj_qkv.weight", c.conv_dim(), D, g.qkv) || !mat(pa + ".in_proj_z.weight", c.val_dim(), D, g.z) || !mat(pa + ".out_proj.weight", D, c.val_dim(), g.out) ||
+                if (!mat(pa + ".in_proj_qkv.weight", c.conv_dim(), D, g.qkv, 8u) || !mat(pa + ".in_proj_z.weight", c.val_dim(), D, g.z, 8u) || !mat(pa + ".out_proj.weight", D, c.val_dim(), g.out, 8u) ||
                     !f32(pa + ".in_proj_a.weight", int64_t(c.gdn_vheads) * D, g.a) || !f32(pa + ".in_proj_b.weight", int64_t(c.gdn_vheads) * D, g.b) ||
                     !f32(pa + ".conv1d.weight", int64_t(c.conv_dim()) * c.conv_k, g.conv) || !f32(pa + ".A_log", c.gdn_vheads, g.A_log) ||
                     !f32(pa + ".dt_bias", c.gdn_vheads, g.dt_bias) || !f32(pa + ".norm.weight", c.gdn_vdim, g.norm))
@@ -185,16 +259,16 @@ struct LoaderImpl {
             }
             MoeLayer& e = L.moe;
             const std::string pm = p + ".mlp";
-            if (!f32(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate) || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
-                !mat(pm + ".shared_expert.up_proj.weight", c.I_shared, D, e.sh_up) || !mat(pm + ".shared_expert.down_proj.weight", D, c.I_shared, e.sh_down) ||
+            if (!f32(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate) || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate, 4u) ||
+                !mat(pm + ".shared_expert.up_proj.weight", c.I_shared, D, e.sh_up, 4u) || !mat(pm + ".shared_expert.down_proj.weight", D, c.I_shared, e.sh_down, 4u) ||
                 !f32(pm + ".shared_expert_gate.weight", D, e.sh_gate_w))
                 return false;
             if (c.has_ple(il)) {
                 PleLayer& pl = L.ple;
                 const std::string pp = p + ".ple";
                 pl.present = true;
-                if (!f32(pp + ".conv1d.weight", int64_t(c.hcD()) * c.ple_conv_k, pl.conv) || !mat(pp + ".key_proj.weight", c.hcD(), c.ple_dim, pl.key) ||
-                    !mat(pp + ".value_proj.weight", D, c.ple_dim, pl.value) || !f32(pp + ".norm_key.weight", c.hcD(), pl.norm_key) ||
+                if (!f32(pp + ".conv1d.weight", int64_t(c.hcD()) * c.ple_conv_k, pl.conv) || !mat(pp + ".key_proj.weight", c.hcD(), c.ple_dim, pl.key, 2u) ||
+                    !mat(pp + ".value_proj.weight", D, c.ple_dim, pl.value, 2u) || !f32(pp + ".norm_key.weight", c.hcD(), pl.norm_key) ||
                     !f32(pp + ".norm_query.weight", c.hcD(), pl.norm_query) || !f32(pp + ".norm_conv.weight", c.hcD(), pl.norm_conv))
                     return false;
             }
@@ -248,9 +322,15 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     e = cudaMallocHost(&st, kStage);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
     L.stage = static_cast<uint8_t*>(st);
+    if (L.max_q4_tmp > 0) {
+        e = cudaMalloc(reinterpret_cast<void**>(&L.q4_tmp), L.max_q4_tmp);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (q4_tmp)"); cudaFreeHost(st); return false; }
+    }
     L.dry = false;
     L.cursor = 0;
-    if (!L.trunk()) { cudaFreeHost(st); return false; }
+    const bool tok = L.trunk();
+    if (L.q4_tmp) { cudaFree(L.q4_tmp); L.q4_tmp = nullptr; }
+    if (!tok) { cudaFreeHost(st); return false; }
     if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensor chunks differ after upload"; cudaFreeHost(st); return false; }
 
     if (opt.load_experts) {
@@ -297,7 +377,7 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     if ((np && np[0] == '1') || (np2 && np2[0] == '1') || (pm && pm[0] == '0')) return true;   // test switch: no packed copies (the file-form kernels run)
     const bool hc_only = pm && pm[0] == '1';
     std::vector<DevMat*> mats;
-    auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
+    auto add = [&](DevMat& m) { if (m.p && !m.qp && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
     if (hc_only) {
         add(mixer.down); add(mixer.up);
         for (Layer& L : layers) {

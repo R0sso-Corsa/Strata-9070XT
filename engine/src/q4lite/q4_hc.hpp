@@ -25,4 +25,20 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
 void hc_read_fused_fq8(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* hn,
                        strata::ling32::gpu::Q8Blk* rot_q8, float* t, float* raw, float* x, cudaStream_t s);
 
+// Fused hc_norm + fwht128 for any N >= 1 when D == 2048 (returns false if D != 2048).
+bool hc_norm_rot(const float* h, const float* norm_w, int hc, int D, float eps, int N, float* hn, float* rot, cudaStream_t s);
+
+// 1..4 tokens, the same fused read over planar Q5_g64 / Q6_g64 matrices using Q8_1 (Q8Blk) sdot4/__dp4a (Stage 7C.2)
+void hc_read_fused_q_q8(const float* h, const float* norm_w,
+                        const uint8_t* down_lo, const uint8_t* down_hi, const float* down_sc,
+                        const uint8_t* up_lo, const uint8_t* up_hi, const float* up_sc,
+                        const uint8_t* inj_lo, const uint8_t* inj_hi, const float* inj_sc,
+                        int q_bits, int hc, int D, int rank, float eps, int N, float* hn,
+                        strata::ling32::gpu::Q8Blk* rot_q8, float* t, float* raw, float* x, cudaStream_t s);
+
+// 1..4 tokens, the same fused read over in-place planar S8_K matrices using Q8_1 (Q8Blk) sdot4/__dp4a (Stage 7C.2)
+void hc_read_fused_pq8(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up,
+                       const int8_t* q_inj, const float* e_inj, int hc, int D, int rank, float eps, int N, float* hn,
+                       strata::ling32::gpu::Q8Blk* rot_q8, float* t, float* raw, float* x, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

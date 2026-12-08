@@ -323,6 +323,7 @@ int main(int argc, char** argv) {
         set_env_if_unset("STRATA_HIP_WMMA", "auto");
         set_env_if_unset("STRATA_HIP_WMMA_MIN_Q", "1024");
         set_env_if_unset("STRATA_Q4_PACK_MODE", "0");
+        set_env_if_unset("STRATA_Q4_TRUNK_QBITS", "8");
         set_env_if_unset("STRATA_Q4_DECODE_Q8", "1");
         set_env_if_unset("STRATA_Q4_HEAD_Q4", "1");
         const char* hq4 = std::getenv("STRATA_Q4_HEAD_Q4");
@@ -399,7 +400,7 @@ int main(int argc, char** argv) {
     }
 #if defined(STRATA_USE_HIP)
     if (is_rx9070_wddm && !o.vram_reserve_set) {
-        const uint64_t wddm_floor = o.max_ctx > 98304 ? 4800 : (o.max_ctx > 65536 ? 3000 : (o.max_ctx > 32768 ? 2600 : 1800));
+        const uint64_t wddm_floor = o.max_ctx > 98304 ? 4650 : (o.max_ctx > 65536 ? 3000 : (o.max_ctx > 32768 ? 2600 : 1800));
         if (o.vram_reserve_mb < wddm_floor) o.vram_reserve_mb = wddm_floor;
     }
 #endif
@@ -432,14 +433,16 @@ int main(int argc, char** argv) {
     if (is_rx9070_wddm) {
         const char* wmma_env = std::getenv("STRATA_HIP_WMMA");
         const char* pack_env = std::getenv("STRATA_Q4_PACK_MODE");
+        const char* qb_env = std::getenv("STRATA_Q4_TRUNK_QBITS");
         const char* q8_env = std::getenv("STRATA_Q4_DECODE_Q8");
         const char* hq4_env = std::getenv("STRATA_Q4_HEAD_Q4");
         const char* hh_env = std::getenv("STRATA_Q4_HOST_HEAD");
-        std::printf("q4lite: rx9070-wddm profile active (graph=%s, one_stream=%s, wmma=%s, pack_mode=%s, decode_q8=%s, head_q4=%s, host_head=%s, vram_reserve=%llu MiB)\n",
+        std::printf("q4lite: rx9070-wddm profile active (graph=%s, one_stream=%s, wmma=%s, pack_mode=%s, trunk_qbits=%s, decode_q8=%s, head_q4=%s, host_head=%s, vram_reserve=%llu MiB)\n",
                     std::getenv("STRATA_Q4_GRAPH") ? std::getenv("STRATA_Q4_GRAPH") : "0",
                     std::getenv("STRATA_Q4_ONE_STREAM") ? std::getenv("STRATA_Q4_ONE_STREAM") : "0",
                     wmma_env ? wmma_env : "0",
                     pack_env ? pack_env : "2",
+                    qb_env ? qb_env : "0",
                     q8_env ? q8_env : "0",
                     hq4_env ? hq4_env : "0",
                     hh_env ? hh_env : "0",
@@ -737,29 +740,44 @@ int main(int argc, char** argv) {
             auto t0 = std::chrono::steady_clock::now();
             int cur = -1;
             size_t done = 0;
+            const char* dump_lg_path = std::getenv("STRATA_Q4_DUMP_LOGITS");
+            std::vector<float> dump_lg;
+            auto dump_append = [&](const std::vector<float>& lg) {
+                if (!dump_lg_path || !dump_lg_path[0] || lg.empty()) return;
+                std::ofstream df(dump_lg_path, (pi == 0 && out.empty()) ? (std::ios::binary | std::ios::trunc) : (std::ios::binary | std::ios::app));
+                df.write(reinterpret_cast<const char*>(lg.data()), static_cast<std::streamsize>(lg.size() * sizeof(float)));
+            };
             while (done < ids.size()) {
                 const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
                 const bool last = done + n == ids.size();
                 if (!last) eng.hint_next(ids.data() + done + n, static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done - n)));
-                if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                if (!eng.forward(ids.data() + done, n, last ? 1 : 0, (last && dump_lg_path) ? &dump_lg : nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                if (last && dump_lg_path) dump_append(dump_lg);
                 done += n;
             }
             const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (eo.profile) eng.profile_report(true);
+            if (eo.profile) {
+                const std::string pf_rep = eng.profile_report(true);
+                if (std::getenv("STRATA_Q4_PF_PROF")) std::printf("prefill profile:\n%s", pf_rep.c_str());
+            }
             auto t1 = std::chrono::steady_clock::now();
             for (int g = 0; g < o.gen; ++g) {
                 out.push_back(cur);
                 int nxt = -1;   // not &cur: forward() reads ids[] after it has written argmax_out
-                if (g + 1 < o.gen && !eng.forward(&cur, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                const bool want_d = dump_lg_path && (g < 15);
+                if (g + 1 < o.gen && !eng.forward(&cur, 1, 1, want_d ? &dump_lg : nullptr, err, &nxt)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                if (want_d && g + 1 < o.gen) dump_append(dump_lg);
                 cur = nxt;
             }
             const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
             std::printf("prompt %zu (%zu tokens): prefill %.2f s; plain decode %d tokens %.2f s (%.2f tok/s)\n", pi, ids.size(), pf, o.gen, dg, (o.gen - 1) / std::max(1e-9, dg));
+            if (eo.profile && (std::getenv("STRATA_Q4_PF_PROF") || (plist.size() == 1 && !use_mtp))) {
+                std::printf("decode profile:\n%s", eng.profile_report(true).c_str());
+            }
             if (plist.size() == 1 && !use_mtp) {
                 std::printf("ids:");
                 for (int t : out) std::printf(" %d", t);
                 std::printf("\n");
-                if (eo.profile) std::printf("decode profile:\n%s", eng.profile_report(true).c_str());
             }
             if (!use_mtp) continue;
             SpecStats st;

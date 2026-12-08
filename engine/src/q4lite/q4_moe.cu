@@ -3,6 +3,7 @@
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
 #include "q4_prefill.hpp"
+#include "q4_q56_dev.cuh"
 
 #include <cuda_fp16.h>
 
@@ -1394,6 +1395,10 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
     return true;
 }
+bool dense_gemm_q(const uint8_t* q_lo, const uint8_t* q_hi, const float* q_sc, int q_bits, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x) {
+    (void)q_lo; (void)q_hi; (void)q_sc; (void)q_bits; (void)rows; (void)K; (void)x; (void)N; (void)out; (void)out_stride; (void)s; (void)reuse_x;
+    return false;
+}
 
 void dense_release() {
 #ifdef Q4I8_PROF
@@ -1428,6 +1433,8 @@ struct DenseWsH {
     int8_t* dq = nullptr;   // k_i8_dir: planar int8 weights / group scales decoded per call for matrices without a packed copy
     float* de = nullptr;
     size_t dq_cap = 0, de_cap = 0;
+    const float* last_x = nullptr;
+    int last_N = 0, last_K = 0, last_i8 = 0;
 };
 std::mutex g_dw_mu;
 std::map<cudaStream_t, DenseWsH>& dense_map() {
@@ -1445,9 +1452,13 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 #include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 WMMA dense GEMM launchers
 }  // namespace
 
-bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (g_pf_i8_dense <= 0 || !W || (K & 255) || N < 1 || rows < 9) return false;   // rows <= 8 (the hyper-connection inject): Ling's path
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x) {
+    if (g_pf_i8_dense <= 0 || (K & 255) || N < 1) return false;
     if (code != 4 && code != 5 && code != 6 && code != 8) return false;
+    static const int use_dir = std::getenv("STRATA_Q4_PF_I8_DIR") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIR")) : 1;   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
+    static const int use_wire = std::getenv("STRATA_Q4_PF_I8_WIRE") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_WIRE")) : 1;   // 1: wire-direct register decode when !qp (zero dir_decode scratch round-trip)
+    if (!W && (!qp || !ep || !use_dir || N < 16)) return false;
+    if (rows < 9) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     if (!tc8_available(dev)) return false;
@@ -1457,37 +1468,21 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         std::lock_guard<std::mutex> lk(g_dw_mu);
         ws = &dense_map()[s];
     }
-    if (!tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s)) return false;
-    static const int use_dir = std::getenv("STRATA_Q4_PF_I8_DIR") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIR")) : 1;   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
+    const bool hit = reuse_x && ws->last_x == x && ws->last_N == N && ws->last_K == K && ws->last_i8 == i8 && ws->g.xh && ws->g.xs;
+    if (!hit) {
+        if (!tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s)) { ws->last_x = nullptr; return false; }
+        ws->last_x = x; ws->last_N = N; ws->last_K = K; ws->last_i8 = i8;
+    }
+    static const bool use_w32 = [] {
+        const char* e = std::getenv("STRATA_Q4_WMMA32");
+        if (e && e[0] == '0') return false;
+        int d = 0;
+        cudaGetDevice(&d);
+        cudaDeviceProp dp{};
+        return cudaGetDeviceProperties(&dp, d < 0 ? 0 : d) == cudaSuccess && std::strncmp(dp.gcnArchName, "gfx12", 5) == 0;
+    }();
     if (use_dir && N >= 16) {
         const int nsb_d = K >> 8;
-        const int8_t* q = qp;
-        const float* e = ep;
-        if (!q || !e) {   // no packed copy: decode the matrix into a scratch (per call)
-            const size_t nq = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
-            if (nq > ws->dq_cap) {
-                cudaFree(ws->dq);
-                ws->dq = nullptr;
-                ws->dq_cap = 0;
-                if (cudaMalloc(reinterpret_cast<void**>(&ws->dq), nq) != cudaSuccess) { ws->dq = nullptr; return false; }
-                ws->dq_cap = nq;
-            }
-            if (ne > ws->de_cap) {
-                cudaFree(ws->de);
-                ws->de = nullptr;
-                ws->de_cap = 0;
-                if (cudaMalloc(reinterpret_cast<void**>(&ws->de), ne * 4) != cudaSuccess) { ws->de = nullptr; return false; }
-                ws->de_cap = ne;
-            }
-            switch (code) {
-            case 4: dir_decode<4>(W, rows, K, ws->dq, ws->de, s); break;
-            case 5: dir_decode<5>(W, rows, K, ws->dq, ws->de, s); break;
-            case 6: dir_decode<6>(W, rows, K, ws->dq, ws->de, s); break;
-            default: dir_decode<8>(W, rows, K, ws->dq, ws->de, s); break;
-            }
-            q = ws->dq;
-            e = ws->de;
-        }
         const int nq = N >= 64 ? 4 : N >= 32 ? 2 : 1;
         const int blocks = ((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16));
         int z = 1;
@@ -1508,8 +1503,40 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
             stride_d = rows;
             zstride_d = static_cast<size_t>(N) * rows;
         }
-        if (i8 >= 2) dir_nq<2>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
-        else dir_nq<1>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+        if ((!qp || !ep) && use_wire) {
+            if (i8 >= 2) dir_wire_code<2>(code, nq, use_w32, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            else dir_wire_code<1>(code, nq, use_w32, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+        } else {
+            const int8_t* q = qp;
+            const float* e = ep;
+            if (!q || !e) {   // fallback when STRATA_Q4_PF_I8_WIRE=0
+                const size_t nq_b = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
+                if (nq_b > ws->dq_cap) {
+                    cudaFree(ws->dq);
+                    ws->dq = nullptr;
+                    ws->dq_cap = 0;
+                    if (cudaMalloc(reinterpret_cast<void**>(&ws->dq), nq_b) != cudaSuccess) { ws->dq = nullptr; return false; }
+                    ws->dq_cap = nq_b;
+                }
+                if (ne > ws->de_cap) {
+                    cudaFree(ws->de);
+                    ws->de = nullptr;
+                    ws->de_cap = 0;
+                    if (cudaMalloc(reinterpret_cast<void**>(&ws->de), ne * 4) != cudaSuccess) { ws->de = nullptr; return false; }
+                    ws->de_cap = ne;
+                }
+                switch (code) {
+                case 4: dir_decode<4>(W, rows, K, ws->dq, ws->de, s); break;
+                case 5: dir_decode<5>(W, rows, K, ws->dq, ws->de, s); break;
+                case 6: dir_decode<6>(W, rows, K, ws->dq, ws->de, s); break;
+                default: dir_decode<8>(W, rows, K, ws->dq, ws->de, s); break;
+                }
+                q = ws->dq;
+                e = ws->de;
+            }
+            if (i8 >= 2) dir_nq<2>(nq, use_w32, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            else dir_nq<1>(nq, use_w32, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+        }
         if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
         return true;
     }
@@ -1555,6 +1582,56 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     default: dense8_ns<8>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
     }
     if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
+    return true;
+}
+bool dense_gemm_q(const uint8_t* q_lo, const uint8_t* q_hi, const float* q_sc, int q_bits, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x) {
+    if (g_pf_i8_dense <= 0 || !q_lo || !q_hi || !q_sc || (q_bits != 5 && q_bits != 6) || rows < 9 || (K & 255) || N < 16) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!tc8_available(dev)) return false;
+    const int i8 = tc8_ns(g_pf_i8_dense);
+    DenseWsH* ws;
+    {
+        std::lock_guard<std::mutex> lk(g_dw_mu);
+        ws = &dense_map()[s];
+    }
+    const bool hit = reuse_x && ws->last_x == x && ws->last_N == N && ws->last_K == K && ws->last_i8 == i8 && ws->g.xh && ws->g.xs;
+    if (!hit) {
+        if (!tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s)) { ws->last_x = nullptr; return false; }
+        ws->last_x = x; ws->last_N = N; ws->last_K = K; ws->last_i8 = i8;
+    }
+    static const bool use_w32 = [] {
+        const char* e = std::getenv("STRATA_Q4_WMMA32");
+        if (e && e[0] == '0') return false;
+        int d = 0;
+        cudaGetDevice(&d);
+        cudaDeviceProp dp{};
+        return cudaGetDeviceProperties(&dp, d < 0 ? 0 : d) == cudaSuccess && std::strncmp(dp.gcnArchName, "gfx12", 5) == 0;
+    }();
+    const int nsb_d = K >> 8;
+    const int nq = N >= 64 ? 4 : N >= 32 ? 2 : 1;
+    const int blocks = ((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16));
+    int z = 1;
+    while (blocks * z < 192 && z < 8 && nsb_d % (z * 2) == 0 && nsb_d / (z * 2) >= 2) z *= 2;
+    float* dst_d = out;
+    int stride_d = out_stride;
+    size_t zstride_d = 0;
+    if (z > 1) {
+        const size_t need = static_cast<size_t>(z) * N * rows;
+        if (need > ws->part_cap) {
+            cudaFree(ws->part);
+            ws->part = nullptr;
+            ws->part_cap = 0;
+            if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need * 4) != cudaSuccess) { ws->part = nullptr; return false; }
+            ws->part_cap = need;
+        }
+        dst_d = ws->part;
+        stride_d = rows;
+        zstride_d = static_cast<size_t>(N) * rows;
+    }
+    if (i8 >= 2) dir_q_bits<2>(q_bits, nq, use_w32, q_lo, q_hi, q_sc, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+    else dir_q_bits<1>(q_bits, nq, use_w32, q_lo, q_hi, q_sc, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+    if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
     return true;
 }
 void dense_release() {

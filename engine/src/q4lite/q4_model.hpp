@@ -21,7 +21,13 @@
 
 namespace strata::q4lite {
 
-using ling32::DevMat;
+struct DevMat : ling32::DevMat {
+    const uint8_t* q_lo = nullptr;    // planar Q5_g64 / Q6_g64 low nibbles [rows][K/2]
+    const uint8_t* q_hi = nullptr;    // high bit-plane ([rows][K/8] for Q5, [rows][K/4] for Q6)
+    const float* q_sc = nullptr;      // FP32 per-64 group scales [rows][K/64]
+    int q_bits = 0;                   // 0 = off, 5 = Q5_g64, 6 = Q6_g64
+    explicit operator bool() const { return p != nullptr || q_lo != nullptr || qp != nullptr; }
+};
 using ling32::ExpertDesc;
 
 // GatedResidual (hyper-connection) of one sub-layer: hc_norm weight is the RAW checkpoint weight (the kernels apply 1 + w).
@@ -96,17 +102,60 @@ inline bool d_head_q4_on() {
     }();
     return on;
 }
+// STRATA_Q4_TRUNK_QBITS: 0 = off, 5 = planar Q5_g64, 6 = planar Q6_g64, 8 = in-place planar S8_K,
+//   56 = Q6 on hc + Q5 on rest, 68 = planar S8_K on hc + Q6_g64 on rest
+// STRATA_Q4_TRUNK_QMASK: group bitmask (1=hc, 2=ple, 4=shared, 8=gdn, 16=attn; default 31)
+inline int d_trunk_qbits() {
+    static const int bits = [] {
+        const char* e = std::getenv("STRATA_Q4_TRUNK_QBITS");
+        if (!e || !e[0]) return 0;
+        const int v = std::atoi(e);
+        return (v == 5 || v == 6 || v == 8 || v == 56 || v == 68) ? v : 0;
+    }();
+    return bits;
+}
+inline uint32_t d_trunk_qmask() {
+    static const uint32_t mask = [] {
+        const char* e = std::getenv("STRATA_Q4_TRUNK_QMASK");
+        if (!e || !e[0]) return 31u;
+        return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+    }();
+    return mask;
+}
+inline int d_trunk_group_bits(uint32_t grp_bit) {
+    if (grp_bit == 0 || (d_trunk_qmask() & grp_bit) == 0) return 0;
+    const int qb = d_trunk_qbits();
+    if (qb == 5 || qb == 6 || qb == 8) return qb;
+    if (qb == 56) return (grp_bit == 1u) ? 6 : 5;
+    if (qb == 68) return (grp_bit == 1u) ? 8 : 6;
+    return 0;
+}
 // STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
 inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
 inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
-inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
-    else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
-    else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
+inline bool d_rows4_on() { static const bool on = [] { const char* e = std::getenv("STRATA_Q4_ROWS4"); return !(e && e[0] == '0'); }(); return on; }
+inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x = false) {
+    if (d_rows4_on() && N >= 16 && m.rows <= 4 && (m.cols & 255) == 0) {
+        if (m.q_bits && m.q_lo && m.q_hi && m.q_sc) { gpu::gemv_rows4_q_f32(m.q_lo, m.q_hi, m.q_sc, m.q_bits, m.rows, m.cols, x, N, out, out_stride, s); return; }
+        if (m.qp && m.ep) { gpu::gemv_rows4_s8p_f32(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s); return; }
+        if (m.code == 8 && m.p) { gpu::gemv_rows4_s8f_f32(m.p, m.rows, m.cols, x, N, out, out_stride, s); return; }
+    }
+    if (m.q_bits && m.q_lo && m.q_hi && m.q_sc) {
+        if (N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm_q(m.q_lo, m.q_hi, m.q_sc, m.q_bits, m.rows, m.cols, x, N, out, out_stride, s, reuse_x)) return;
+        gpu::gemv_q_f32(m.q_lo, m.q_hi, m.q_sc, m.q_bits, m.rows, m.cols, x, N, out, out_stride, s);
+        return;
+    }
+    if ((N <= d_gemv_nmax() || !m.p) && m.qp && m.ep) {
+        if (N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s, reuse_x)) return;
+        gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+    } else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
+    else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s, reuse_x)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }
 inline void gemv_dense_q8(const DevMat& m, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s) {
-    if (N <= 4 && m.code == 8 && m.p && (m.cols & 255) == 0) gpu::gemv_s8f_q8(m.p, m.rows, m.cols, xq, N, out, out_stride, s);
+    if (N <= 4 && m.q_bits && m.q_lo && m.q_hi && m.q_sc && (m.cols & 255) == 0) gpu::gemv_q_q8(m.q_lo, m.q_hi, m.q_sc, m.q_bits, m.rows, m.cols, xq, N, out, out_stride, s);
+    else if (N <= 4 && m.qp && m.ep && (m.cols & 255) == 0) gpu::gemv_s8p_q8(m.qp, m.ep, m.rows, m.cols, xq, N, out, out_stride, s);
+    else if (N <= 4 && m.code == 8 && m.p && (m.cols & 255) == 0) gpu::gemv_s8f_q8(m.p, m.rows, m.cols, xq, N, out, out_stride, s);
     else if (N <= 4 && m.code == 6 && m.p && (m.cols & 255) == 0) gpu::gemv_s6f_q8(m.p, m.rows, m.cols, xq, N, out, out_stride, s);
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, xq, true, N, out, out_stride, false, s);
 }

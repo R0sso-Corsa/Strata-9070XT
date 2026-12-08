@@ -24,4 +24,17 @@ void build_head_q4(const uint8_t* W_s8f, int rows, int K, uint8_t* q4_qs, void* 
 void gemv_q4_head_q8(const uint8_t* q4_qs, const void* q4_sc_half, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
 void head_topk512_rescore_s8f_q8(const uint8_t* W_s8f, int V, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* lg, int* cand_idx, cudaStream_t s);
 
+// Phase 7: Planar Q5_g64 / Q6_g64 dense trunk (FP32 scales), in-place planar S8_K Q8_1 GEMV, and fast rows<=4 prefill GEMV
+void build_sk_q(const uint8_t* W_sk, int code, int q_bits, int rows, int K, uint8_t* q_lo, uint8_t* q_hi, float* q_sc, cudaStream_t s);
+void gemv_q_q8(const uint8_t* q_lo, const uint8_t* q_hi, const float* q_sc, int q_bits, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_q_f32(const uint8_t* q_lo, const uint8_t* q_hi, const float* q_sc, int q_bits, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+void gemv2_swiglu_q_q8(const uint8_t* g_lo, const uint8_t* g_hi, const float* g_sc, const uint8_t* u_lo, const uint8_t* u_hi, const float* u_sc,
+                       int q_bits, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
+void gemv2_swiglu_s8p_q8(const int8_t* g_qp, const float* g_ep, const int8_t* u_qp, const float* u_ep,
+                         int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_s8p_q8(const int8_t* qp, const float* ep, int rows, int K, const strata::ling32::gpu::Q8Blk* xq, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_rows4_s8f_f32(const uint8_t* W_s8f, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_rows4_s8p_f32(const int8_t* qp, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_rows4_q_f32(const uint8_t* q_lo, const uint8_t* q_hi, const float* q_sc, int q_bits, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

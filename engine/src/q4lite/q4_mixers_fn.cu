@@ -349,7 +349,7 @@ public:
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+        gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s, N >= 16);
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
         for (int j = 0; j < nseg; ++j) {
@@ -372,9 +372,9 @@ public:
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+        gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s, N >= 16);
+        gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s, N >= 16);
+        gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s, N >= 16);
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
             A& a = attn_[sl];
@@ -410,7 +410,7 @@ public:
             gemv_dense_q8(W.z, pj_xq8_, N, pj_z_, c.val_dim(), s);
         } else {
             gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
-            gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+            gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s, N >= 16);
         }
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
@@ -454,9 +454,9 @@ public:
             gemv_dense_q8(W.ix_qk, pj_xq8_, N, pj_ix_, as_.ix_width(), s);
         } else {
             gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
-            gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
-            gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
-            gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+            gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s, N >= 16);
+            gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s, N >= 16);
+            gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s, N >= 16);
         }
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }

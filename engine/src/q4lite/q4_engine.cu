@@ -251,7 +251,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(opt.logits_rows) * D, "xlast", err) &&
               dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err) &&
               dalloc(&I.xq8, static_cast<size_t>(16) * (std::max({HD, static_cast<size_t>(c.val_dim()), static_cast<size_t>(c.q_dim()), static_cast<size_t>(c.ple_dim)}) / 64), "xq8", err) &&
-              dalloc(&I.shq8, static_cast<size_t>(16) * (static_cast<size_t>(c.I_shared) / 64), "shq8", err);
+              dalloc(&I.shq8, static_cast<size_t>(16) * (std::max(static_cast<size_t>(c.I_shared), D) / 64), "shq8", err);
     if (!ok) return false;
     if (model.h_embed) {
         I.embrow_bytes = static_cast<size_t>(D / 256) * 262;
@@ -548,33 +548,49 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
     static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
-        if (!no_fuse && d_q8_on() && N <= 4 && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
+        const bool has_inj = hw.inject.rows > 0;
+        if (!no_fuse && d_q8_on() && N <= 4 && hw.down.q_bits && hw.up.q_bits && hw.down.q_bits == hw.up.q_bits &&
+            (!has_inj || hw.inject.q_bits == hw.down.q_bits) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
+            gpu::hc_read_fused_q_q8(I.h, hw.norm,
+                                    hw.down.q_lo, hw.down.q_hi, hw.down.q_sc,
+                                    hw.up.q_lo, hw.up.q_hi, hw.up.q_sc,
+                                    has_inj ? hw.inject.q_lo : nullptr, has_inj ? hw.inject.q_hi : nullptr, has_inj ? hw.inject.q_sc : nullptr,
+                                    hw.down.q_bits, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.xq8, I.t, I.raw, I.x, st);
+        } else if (!no_fuse && d_q8_on() && N <= 4 && hw.down.qp && hw.up.qp && (!has_inj || hw.inject.qp) &&
+            gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
+            gpu::hc_read_fused_pq8(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep,
+                                   has_inj ? hw.inject.qp : nullptr, has_inj ? hw.inject.ep : nullptr,
+                                   c.hc, D, c.hc_rank, c.eps, N, I.hn, I.xq8, I.t, I.raw, I.x, st);
+        } else if (!no_fuse && d_q8_on() && N <= 4 && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_fq8(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.xq8, I.t, I.raw, I.x, st);   // file-form S8_K + Q8_1 sdot4 (N=1..4)
         } else if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
-        } else if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
-            gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
+        } else if (!no_fuse && hw.down.qp && hw.up.qp && (!has_inj || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
+            gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, has_inj ? hw.inject.qp : nullptr, has_inj ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
         } else if (d_q8_on() && N <= 4) {
             gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
             gpu::quant_q8(I.hn, I.xq8, N, HD, true, st);
             gemv_dense_q8(hw.down, I.xq8, N, I.t, c.hc_rank, st);
             gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
-            if (hw.inject.p) gemv_dense_q8(hw.inject, I.xq8, N, I.raw, c.hc, st);
+            if (has_inj) gemv_dense_q8(hw.inject, I.xq8, N, I.raw, c.hc, st);
             gpu::quant_q8(I.t, I.xq8, N, c.hc_rank, true, st);
             gemv_dense_q8(hw.up, I.xq8, N, I.u, HD, st);
             gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
         } else {
-            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
-            L::fwht128(I.hn, I.rot, N, HD, st);
+            if (N < 16 || no_fuse || !gpu::hc_norm_rot(I.h, hw.norm, c.hc, D, c.eps, N, I.hn, I.rot, st)) {
+                gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
+                L::fwht128(I.hn, I.rot, N, HD, st);
+            }
             gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
+            if (has_inj && N >= 16) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st, true);
             gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
             L::fwht128(I.t, I.trot, N, c.hc_rank, st);
             gemv_dense(hw.up, I.trot, N, I.u, HD, st);
             gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
-            if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+            if (has_inj && N < 16) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
         }
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
@@ -592,10 +608,44 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #else
         const bool sh_min = gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
 #endif
-        const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
-                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+        const bool use_q_sh = e.sh_gate.q_bits && e.sh_up.q_bits && e.sh_gate.q_bits == e.sh_up.q_bits;
+        bool sh_tc = false;
+        if (N > 1 && sh_min) {
+            sh_tc = use_q_sh
+                ? (gpu::dense_gemm_q(e.sh_gate.q_lo, e.sh_gate.q_hi, e.sh_gate.q_sc, e.sh_gate.q_bits, e.sh_gate.rows, e.sh_gate.cols, I.xr, N, I.sh_a, c.I_shared, s2) &&
+                   gpu::dense_gemm_q(e.sh_up.q_lo, e.sh_up.q_hi, e.sh_up.q_sc, e.sh_up.q_bits, e.sh_up.rows, e.sh_up.cols, I.xr, N, I.shr, c.I_shared, s2, true))
+                : (gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
+                   gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2, true));
+        }
         if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
-        else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
+        else if (use_q_sh) {
+            if (d_q8_on() && N <= 4) {
+                gpu::quant_q8(I.x, I.shq8, N, D, true, s2);
+                gpu::gemv2_swiglu_q_q8(e.sh_gate.q_lo, e.sh_gate.q_hi, e.sh_gate.q_sc,
+                                       e.sh_up.q_lo, e.sh_up.q_hi, e.sh_up.q_sc,
+                                       e.sh_gate.q_bits, c.I_shared, D, I.shq8, N, I.sh_a, c.I_shared, s2);
+            } else {
+                gemv_dense(e.sh_gate, I.xr, N, I.sh_a, c.I_shared, s2);
+                gemv_dense(e.sh_up, I.xr, N, I.shr, c.I_shared, s2, true);
+                gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);
+            }
+        } else if (!e.sh_gate.p || !e.sh_up.p) {
+            if (d_q8_on() && N <= 4) {
+                gpu::quant_q8(I.x, I.shq8, N, D, true, s2);
+                if (e.sh_gate.qp && e.sh_gate.ep && e.sh_up.qp && e.sh_up.ep && (D & 255) == 0) {
+                    gpu::gemv2_swiglu_s8p_q8(e.sh_gate.qp, e.sh_gate.ep, e.sh_up.qp, e.sh_up.ep,
+                                             c.I_shared, D, I.shq8, N, I.sh_a, c.I_shared, s2);
+                } else {
+                    gemv_dense_q8(e.sh_gate, I.shq8, N, I.sh_a, c.I_shared, s2);
+                    gemv_dense_q8(e.sh_up, I.shq8, N, I.shr, c.I_shared, s2);
+                    gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);
+                }
+            } else {
+                gemv_dense(e.sh_gate, I.xr, N, I.sh_a, c.I_shared, s2);
+                gemv_dense(e.sh_up, I.xr, N, I.shr, c.I_shared, s2, true);
+                gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);
+            }
+        } else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         if (d_q8_on() && N <= 4) {
             gpu::quant_q8(I.sh_a, I.shq8, N, c.I_shared, true, s2);
             gemv_dense_q8(e.sh_down, I.shq8, N, I.sh_y, D, s2);
@@ -680,7 +730,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
             gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
             gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
-            gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
+            gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st, true);
         }
         gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
         gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
@@ -859,7 +909,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     f_inject(st);
                     f_hc_read(Ly.hc_mlp, false, st);
                     static const bool mi = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
-                    if (mi && Ly.hc_mlp.inject.p) {   // moe_merge + hc_inject in one launch
+                    if (mi && Ly.hc_mlp.inject.rows > 0) {   // moe_merge + hc_inject in one launch
                         f_moe(l, st, true);
                     } else {
                         f_moe(l, st);
